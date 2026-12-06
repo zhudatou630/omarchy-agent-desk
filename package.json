@@ -1,0 +1,19 @@
+{
+  "name": "omarchy-agent-desk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OS-level Agent workspace browser daemon, CLI, and Streamable HTTP MCP for Omarchy (Hyprland)",
+  "bin": {
+    "desk": "./bin/desk"
+  },
+  "scripts": {
+    "daemon": "node src/daemon/server.ts",
+    "cli": "node src/cli/desk.ts",
+    "test": "node --test test/*.test.ts",
+    "check": "npx --no-install tsc --noEmit || node --test test/*.test.ts"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

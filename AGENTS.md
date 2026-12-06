@@ -1,0 +1,81 @@
+# AGENTS.md — omarchy-agent-desk
+
+Guidelines and architectural invariants for maintaining `/home/calmabacus/omarchy-agent-desk`.
+
+## Architecture Overview
+
+Single persistent local daemon (`deskd`) with zero runtime npm dependencies (Node 24+/26 native TypeScript stripping, native `WebSocket`, `node:http`, `node:net`, `node:vm`).
+
+```
+CLI (`src/cli/desk.ts`)  ── Unix Socket ($XDG_RUNTIME_DIR/agent-desk/deskd.sock, 0600) ──┐
+                                                                                          ├─▶ `DeskCore` (`src/daemon/core.ts`)
+MCP (`src/mcp/http.ts`)  ── Streamable HTTP (http://127.0.0.1:19888/mcp) ────────────────┘        │
+                                                                                                   ├─▶ `BrowserLifecycle` (`src/daemon/lifecycle.ts`)
+                                                                                                   ├─▶ `SpaceManager` (`src/daemon/spaces.ts`)
+                                                                                                   ├─▶ `SpaceQueue` (`src/daemon/queue.ts`)
+                                                                                                   └─▶ `src/browser/*` + `src/hyprland/*`
+```
+
+- **Two browser modes in one daemon**:
+  - `workspace` (default): Real headed Chrome (`class=omarchy-agent-chrome`, CDP `127.0.0.1:19222`, persistent profile `~/.local/share/omarchy-agent-desk/chrome-profile`) pinned silently into Hyprland `special:agent`.
+  - `ephemeral`: On-demand clean headless Chrome (CDP `127.0.0.1:19223`, temporary profile, auto-reaped after idle).
+- **Single source of truth**: Every capability lives in `DeskCore.invoke(method, params)`. Both the CLI (`src/cli/desk.ts`), `desk run` script API (`src/browser/runner.ts`), and Streamable HTTP MCP (`src/mcp/http.ts`) are thin wrappers over `DeskCore`.
+
+## Hard-Won Wayland / Hyprland Invariants (Do Not Break!)
+
+1. **Hyprland `render_unfocused = true` (`hypr/agent-desk.lua`)**:
+   - Required so Chrome continues receiving Wayland frame callbacks while `special:agent` is hidden. Removing it causes `Page.captureScreenshot` to hang after DOM mutations.
+2. **CDP `Emulation.setFocusEmulationEnabled({ enabled: true })` (`src/browser/cdp.ts`)**:
+   - Required on attach so Chromium dispatches `Input.dispatchMouseEvent` / `Input.insertText` into hidden/unfocused Wayland windows without stealing OS focus.
+3. **`Target.activateTarget` before input/screenshot (`src/browser/actions.ts`)**:
+   - Switches tabs *inside* the hidden Chrome window so background-tab clicks and screenshots work reliably; `suppress_event = "activate activatefocus maximize"` in `hypr/agent-desk.lua` prevents OS focus theft.
+4. **Never kill the last tab of `workspace` Chrome (`src/daemon/core.ts`)**:
+   - `space.close` and `tab.close` create an `about:blank` placeholder tab before closing the final tab in `workspace` mode so the persistent Chrome process stays alive.
+5. **Hyprland 0.57+ Lua syntax**:
+   - Omarchy uses Hyprland's Lua config (`o.window`, `o.bind`, `hyprctl eval 'hl.exec_cmd(...)'`), not legacy `.conf` `windowrulev2` / `hyprctl dispatch exec "[...]"`. Always validate edits with `hyprctl reload && hyprctl configerrors`.
+6. **Node native TS compatibility**:
+   - Keep `erasableSyntaxOnly` + `verbatimModuleSyntax` clean (`import type`, no `enum`, no constructor parameter properties) so `node src/...ts` runs directly without a build step.
+
+## Adding a New Capability (Checklist)
+
+1. Implement the browser/desktop primitive in `src/browser/` or `src/hyprland/`.
+2. Expose a canonical RPC method in `DeskCore.invoke()` (`src/daemon/core.ts`).
+3. Wire thin wrappers in:
+   - `src/cli/desk.ts` (CLI command + `--help`)
+   - `src/browser/runner.ts` + `script.run` in `src/daemon/core.ts` (if useful in `desk run`)
+   - `src/mcp/http.ts` (`MCP_TOOLS` + `TOOL_TO_RPC`)
+4. Update `skill/SKILL.md` only if agents need to know about the new command/workflow.
+5. Add/update tests in `test/*.test.ts`.
+
+## System Integration Map
+
+- Binary symlink: `~/.local/bin/desk` -> `bin/desk`
+- Systemd user unit: `~/.config/systemd/user/agent-desk.service` -> `systemd/agent-desk.service`
+- Hyprland config: `~/.config/hypr/hyprland.lua` loads `hypr/agent-desk.lua` (`Super + Alt + A` toggles `special:agent`)
+- Shared Skill symlinks: `~/.agents/skills/agent-desk`, `~/.pi/agent/skills/agent-desk`, `~/.gemini/config/skills/agent-desk` -> `skill/`
+- Pi MCP config: `~/.pi/agent/mcp.json` (`agent-desk`, `url: http://127.0.0.1:19888/mcp`, `exposure: "codemode"`)
+
+## Dev & Verification Workflow
+
+```bash
+# Unit & MCP HTTP tests
+npm test
+
+# Strict type check (if @types/node is available via pi-web or local devDeps)
+/home/calmabacus/pi-web/node_modules/.bin/tsc -p tsconfig.json \
+  --typeRoots /home/calmabacus/pi-web/node_modules/@types --noEmit
+
+# Apply daemon changes
+systemctl --user restart agent-desk.service
+desk status
+pi mcp list
+
+# Apply Hyprland Lua changes
+hyprctl reload && hyprctl configerrors
+# If window rules changed, restart workspace Chrome so new rules attach:
+desk stop-browser
+```
+
+## Phase 2 Extension Point (Wayland Desktop Control)
+
+Future non-browser desktop automation belongs under `src/hyprland/` (e.g. `windows.ts`, `input.ts`, `atspi.ts` using `hyprctl`, `grim`, `wtype`, `wl-copy`, and AT-SPI over D-Bus) wired into `DeskCore` as `desktop.*` RPC methods — reusing the same daemon, queue, CLI, and `/mcp` surface.
