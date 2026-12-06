@@ -14,7 +14,7 @@ import type { CdpClient, CdpEvent, CdpTargetInfo } from "../src/browser/cdp.ts";
 class FakeCdp {
   targets: CdpTargetInfo[] = [];
   createDelayMs = 0;
-  closeDelayMs = 0;
+  closeLagMs = 0; // real Chrome may still list a target briefly after closeTarget returns
   evalCount = 0;
   isConnected = true;
   private n = 0;
@@ -40,8 +40,9 @@ class FakeCdp {
   }
 
   async closeTarget(id: string) {
-    if (this.closeDelayMs) await sleep(this.closeDelayMs);
-    this.targets = this.targets.filter((t) => t.targetId !== id);
+    const remove = () => (this.targets = this.targets.filter((t) => t.targetId !== id));
+    if (this.closeLagMs) setTimeout(remove, this.closeLagMs);
+    else remove();
     return true;
   }
 
@@ -170,11 +171,12 @@ describe("DeskCore", () => {
       await core.invoke("page.open", { space: "A", url: "https://a.test" });
       await core.invoke("page.open", { space: "B", url: "https://b.test" });
       assert.equal(fake.targets.length, 2);
-      fake.closeDelayMs = 20;
+      fake.closeLagMs = 30;
       await Promise.all([
         core.invoke("space.close", { space: "A" }),
         core.invoke("space.close", { space: "B" }),
       ]);
+      await sleep(60);
       assert.equal(fake.targets.length, 1);
       assert.equal(fake.targets[0].url, "about:blank");
     } finally {

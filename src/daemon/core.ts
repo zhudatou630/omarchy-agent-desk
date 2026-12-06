@@ -1,7 +1,7 @@
 import type { DeskConfig } from "../shared/config.ts";
 import type { BrowserMode, SnapshotResult } from "../shared/protocol.ts";
 import { isAbsolute } from "node:path";
-import { normalizeSpaceName } from "../shared/util.ts";
+import { normalizeSpaceName, sleep } from "../shared/util.ts";
 import { DeskError } from "../shared/errors.ts";
 import { BrowserLifecycle } from "./lifecycle.ts";
 import { SpaceManager, UNOWNED_SPACE } from "./spaces.ts";
@@ -34,6 +34,16 @@ import {
 export { DeskError };
 
 const SPACE_REAP_INTERVAL_MS = 10 * 60_000;
+
+async function waitForTargetsGone(cdp: CdpClient, targetIds: string[], timeoutMs = 3000): Promise<void> {
+  const ids = new Set(targetIds);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const live = await cdp.getPageTargets();
+    if (!live.some((t) => ids.has(t.targetId))) return;
+    await sleep(50);
+  }
+}
 
 export class DeskCore {
   readonly config: DeskConfig;
@@ -164,6 +174,9 @@ export class DeskCore {
         else await closed;
         this.spaces.forgetTarget(targetId);
       }
+      // Target.closeTarget can return while the target is still listed (measured ~20% on Chrome);
+      // release the lock only once they are gone, or the next closer would count them as "remaining".
+      if (mode === "workspace") await waitForTargetsGone(cdp, targetIds);
     });
   }
 
