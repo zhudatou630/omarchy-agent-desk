@@ -67,7 +67,7 @@ EOF
 
 Inside `desk run`, `page` (alias `desk`) exposes: `open`, `snapshot`, `read`, `click`, `fill`, `select`, `hover`, `press`, `type`, `scroll`, `eval`, `wait`, `screenshot`, `tabs`, `newTab`, `useTab`, `closeTab`, `console`, `viewport`, `notifyHuman`, plus `sleep(ms)`.
 
-Scripts run in a separate worker with a hard deadline (`--timeout`, default 60s, max 120s): on timeout the script is killed and no further browser calls are made. Return JSON-serializable values.
+Scripts run in a separate worker with a hard deadline (`--timeout`, default 60s, max 120s): on timeout the script is killed and its queued browser calls are cancelled (an action already executing still finishes). Return JSON-serializable values.
 
 ## Human-in-the-Loop & Safety Rules
 

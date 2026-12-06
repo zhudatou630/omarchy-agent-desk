@@ -113,6 +113,21 @@ describe("SpaceQueue", () => {
     assert.deepEqual(order, ["readonly", "mutating"]);
   });
 
+  it("cancels a task whose signal aborts before it starts", async () => {
+    const q = new SpaceQueue();
+    const ac = new AbortController();
+    let ran = false;
+    q.pause("takeover");
+    const task = q.run("k", async () => {
+      ran = true;
+    }, { respectPause: true, signal: ac.signal });
+    ac.abort();
+    await assert.rejects(task, /cancelled/i);
+    q.resume();
+    await sleep(10);
+    assert.equal(ran, false);
+  });
+
   it("runs same-key tasks in order and isolates failures", async () => {
     const q = new SpaceQueue();
     const order: number[] = [];

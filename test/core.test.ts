@@ -14,6 +14,8 @@ import type { CdpClient, CdpEvent, CdpTargetInfo } from "../src/browser/cdp.ts";
 class FakeCdp {
   targets: CdpTargetInfo[] = [];
   createDelayMs = 0;
+  closeDelayMs = 0;
+  evalCount = 0;
   isConnected = true;
   private n = 0;
   private listeners = new Set<(ev: CdpEvent) => void>();
@@ -38,6 +40,7 @@ class FakeCdp {
   }
 
   async closeTarget(id: string) {
+    if (this.closeDelayMs) await sleep(this.closeDelayMs);
     this.targets = this.targets.filter((t) => t.targetId !== id);
     return true;
   }
@@ -67,6 +70,7 @@ class FakeCdp {
     if (method === "Runtime.evaluate") {
       const expr = String(params.expression);
       if (expr.includes("location.href")) return { result: { value: { url: target?.url ?? "", title: "" } } };
+      this.evalCount++;
       return { result: { value: 42 } };
     }
     return {};
@@ -154,6 +158,43 @@ describe("DeskCore", () => {
       await core.invoke("page.open", { space: "A", url: "https://a.test" });
       await core.invoke("space.close", { space: "A" });
       assert.equal(fake.targets.length, 1);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("concurrent space.close of the last two Spaces keeps workspace Chrome alive", async () => {
+    const fake = new FakeCdp(["about:blank"]);
+    const { core, cleanup } = makeCore(fake);
+    try {
+      await core.invoke("page.open", { space: "A", url: "https://a.test" });
+      await core.invoke("page.open", { space: "B", url: "https://b.test" });
+      assert.equal(fake.targets.length, 2);
+      fake.closeDelayMs = 20;
+      await Promise.all([
+        core.invoke("space.close", { space: "A" }),
+        core.invoke("space.close", { space: "B" }),
+      ]);
+      assert.equal(fake.targets.length, 1);
+      assert.equal(fake.targets[0].url, "about:blank");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("a timed-out desk run never executes its queued actions later", async () => {
+    const fake = new FakeCdp(["about:blank"]);
+    const { core, cleanup } = makeCore(fake);
+    try {
+      await core.invoke("page.open", { space: "A", url: "https://a.test" });
+      core.invoke("human.pause", {});
+      await assert.rejects(
+        core.invoke("script.run", { space: "A", code: "await desk.eval('1')", timeoutMs: 100 }),
+        (e: unknown) => e instanceof DeskError && e.code === "SCRIPT_TIMEOUT",
+      );
+      core.invoke("human.resume", {});
+      await sleep(50);
+      assert.equal(fake.evalCount, 0);
     } finally {
       await cleanup();
     }

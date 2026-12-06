@@ -705,7 +705,8 @@ function pruneOldShots(shotsDir: string): void {
   const cutoff = Date.now() - SHOT_MAX_AGE_MS;
   try {
     for (const name of readdirSync(shotsDir)) {
-      if (!name.endsWith(".png")) continue;
+      // Only our own auto-named files (`<epochMs>-<tabId>.png`), in case shotsDir points at a user folder.
+      if (!/^\d{13}-[A-Za-z0-9._-]+\.png$/.test(name)) continue;
       const file = join(shotsDir, name);
       try {
         if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
