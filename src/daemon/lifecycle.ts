@@ -16,6 +16,7 @@ interface BrowserRuntime {
   profileDir: string;
   tempProfile: boolean;
   child: ChildProcess | null;
+  spawnError?: Error;
   lastUsedAt: number;
   detachTelemetry?: () => void;
   connecting?: Promise<CdpClient>;
@@ -64,25 +65,21 @@ export class BrowserLifecycle {
       return await rt.connecting;
     }
 
-    const cdpPort = mode === "workspace" ? this.config.workspaceCdpPort : this.config.ephemeralCdpPort;
-    const profileDir =
-      mode === "workspace"
-        ? this.config.workspaceProfileDir
-        : mkdtempSync(join(tmpdir(), "agent-desk-ephemeral-"));
-
     if (!rt) {
       rt = {
         mode,
         cdp: new CdpClient(),
-        cdpPort,
-        profileDir,
+        cdpPort: mode === "workspace" ? this.config.workspaceCdpPort : this.config.ephemeralCdpPort,
+        // Ephemeral runtimes get one temp profile for their lifetime (removed in stopMode).
+        profileDir:
+          mode === "workspace"
+            ? this.config.workspaceProfileDir
+            : mkdtempSync(join(tmpdir(), "agent-desk-ephemeral-")),
         tempProfile: mode === "ephemeral",
         child: null,
         lastUsedAt: Date.now(),
       };
       this.runtimes.set(mode, rt);
-    } else if (mode === "ephemeral" && !rt.profileDir) {
-      rt.profileDir = profileDir;
     }
 
     const runtime = rt;
@@ -114,6 +111,9 @@ export class BrowserLifecycle {
 
       const deadline = Date.now() + 15_000;
       while (!wsUrl && Date.now() < deadline) {
+        if (rt.spawnError) {
+          throw new Error(`Failed to launch Chrome (${this.config.chromeBin}): ${rt.spawnError.message}`);
+        }
         await sleep(200);
         wsUrl = await this.probeWsUrl(rt.cdpPort);
       }
@@ -138,6 +138,17 @@ export class BrowserLifecycle {
     return rt.cdp;
   }
 
+  private spawnDetached(rt: BrowserRuntime, args: string[], env?: NodeJS.ProcessEnv): void {
+    rt.spawnError = undefined;
+    const child = spawn(this.config.chromeBin, args, { env, stdio: "ignore", detached: true });
+    // Without an 'error' listener a bad chromeBin (ENOENT/EACCES) would crash the whole daemon.
+    child.once("error", (err) => {
+      rt.spawnError = err;
+    });
+    child.unref();
+    rt.child = child;
+  }
+
   private async spawnChrome(rt: BrowserRuntime): Promise<void> {
     const commonArgs = [
       `--user-data-dir=${rt.profileDir}`,
@@ -159,12 +170,7 @@ export class BrowserLifecycle {
         "--window-size=1440,900",
         "about:blank",
       ];
-      const child = spawn(this.config.chromeBin, args, {
-        stdio: "ignore",
-        detached: true,
-      });
-      child.unref();
-      rt.child = child;
+      this.spawnDetached(rt, args);
       return;
     }
 
@@ -184,13 +190,7 @@ export class BrowserLifecycle {
 
     const launchedViaHypr = await launchInSpecialWorkspace(cmdString, this.config.hyprWorkspace);
     if (!launchedViaHypr) {
-      const child = spawn(this.config.chromeBin, args, {
-        env: { ...process.env, CHROME_DESKTOP: this.config.chromeDesktop },
-        stdio: "ignore",
-        detached: true,
-      });
-      child.unref();
-      rt.child = child;
+      this.spawnDetached(rt, args, { ...process.env, CHROME_DESKTOP: this.config.chromeDesktop });
     }
   }
 

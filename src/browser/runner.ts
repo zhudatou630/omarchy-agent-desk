@@ -1,28 +1,14 @@
-import vm from "node:vm";
+import { Worker } from "node:worker_threads";
 import type { BrowserMode } from "../shared/protocol.ts";
+import { DeskError } from "../shared/errors.ts";
+import { errorMessage } from "../shared/util.ts";
+import type { ParentToWorker, ScriptDeskApi, WorkerToParent } from "./script-api.ts";
 
-export interface ScriptDeskApi {
-  open: (url: string, opts?: { newTab?: boolean; tabId?: string }) => Promise<unknown>;
-  snapshot: (opts?: { interactiveOnly?: boolean; maxNodes?: number; tabId?: string }) => Promise<unknown>;
-  read: (opts?: { maxChars?: number; tabId?: string }) => Promise<unknown>;
-  click: (ref: string, opts?: { button?: "left" | "right" | "middle"; clickCount?: number; force?: boolean; tabId?: string }) => Promise<unknown>;
-  fill: (ref: string, text: string, opts?: { clear?: boolean; submit?: boolean; tabId?: string }) => Promise<unknown>;
-  select: (ref: string, value: string, opts?: { tabId?: string }) => Promise<unknown>;
-  hover: (ref: string, opts?: { tabId?: string }) => Promise<unknown>;
-  press: (key: string, opts?: { tabId?: string }) => Promise<unknown>;
-  type: (text: string, opts?: { tabId?: string }) => Promise<unknown>;
-  scroll: (opts?: { deltaY?: number; deltaX?: number; ref?: string; tabId?: string }) => Promise<unknown>;
-  eval: (expression: string, opts?: { tabId?: string }) => Promise<unknown>;
-  wait: (opts: { timeMs?: number; text?: string; urlContains?: string; selector?: string; timeoutMs?: number; tabId?: string }) => Promise<unknown>;
-  screenshot: (opts?: { outPath?: string; fullPage?: boolean; tabId?: string }) => Promise<unknown>;
-  tabs: (opts?: { all?: boolean }) => Promise<unknown>;
-  newTab: (url?: string) => Promise<unknown>;
-  useTab: (tabId: string) => Promise<unknown>;
-  closeTab: (tabId?: string) => Promise<unknown>;
-  console: (opts?: { onlyErrors?: boolean; limit?: number; clear?: boolean; tabId?: string }) => Promise<unknown>;
-  viewport: (width: number, height: number, opts?: { deviceScaleFactor?: number; mobile?: boolean; tabId?: string }) => Promise<unknown>;
-  notifyHuman: (message: string) => Promise<unknown>;
-}
+export type { ScriptDeskApi } from "./script-api.ts";
+
+const WORKER_URL = new URL("./script-worker.ts", import.meta.url);
+const MAX_LOG_LINES = 500;
+export const SCRIPT_MAX_TIMEOUT_MS = 120_000;
 
 export async function runDeskScript(
   code: string,
@@ -30,47 +16,75 @@ export async function runDeskScript(
   meta: { space: string; mode: BrowserMode; timeoutMs?: number },
 ): Promise<{ result: unknown; logs: string[] }> {
   const logs: string[] = [];
-  const timeoutMs = Math.min(meta.timeoutMs ?? 60_000, 120_000);
+  const timeoutMs = Math.max(1, Math.min(meta.timeoutMs ?? 60_000, SCRIPT_MAX_TIMEOUT_MS));
+  const apiTable = api as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
 
-  const sandbox = {
-    desk: api,
-    page: api,
-    space: meta.space,
-    mode: meta.mode,
-    sleep: (ms: number) => new Promise((r) => setTimeout(r, Math.min(ms, 30_000))),
-    console: {
-      log: (...args: unknown[]) => logs.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")),
-      warn: (...args: unknown[]) => logs.push("[warn] " + args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")),
-      error: (...args: unknown[]) => logs.push("[error] " + args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")),
-    },
-    JSON,
-    URL,
-    URLSearchParams,
-    Math,
-    Date,
-    RegExp,
-    Array,
-    Object,
-    Map,
-    Set,
-    Promise,
-  };
+  const worker = new Worker(WORKER_URL, {
+    workerData: { code, space: meta.space, mode: meta.mode },
+    resourceLimits: { maxOldGenerationSizeMb: 256 },
+  });
 
-  const wrapped = `(async () => {\n${code}\n})()`;
-  const context = vm.createContext(sandbox);
-  const script = new vm.Script(wrapped, { filename: "desk-run.js" });
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+      // Hard stop: kills pending awaits and synchronous loops alike; no further API calls are served.
+      void worker.terminate();
+    };
 
-  const execution = Promise.resolve(script.runInContext(context, { timeout: 10_000 }));
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const result = await Promise.race([
-      execution,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`desk run timed out after ${timeoutMs}ms`)), timeoutMs);
-      }),
-    ]);
-    return { result, logs };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+    const timer = setTimeout(() => {
+      finish(() =>
+        reject(new DeskError("SCRIPT_TIMEOUT", `desk run timed out after ${timeoutMs}ms`, { logs })),
+      );
+    }, timeoutMs);
+
+    worker.on("message", (msg: WorkerToParent) => {
+      if (settled) return;
+      switch (msg.type) {
+        case "log":
+          if (logs.length < MAX_LOG_LINES) logs.push(msg.line);
+          return;
+        case "done":
+          finish(() => resolve({ result: msg.result, logs }));
+          return;
+        case "error":
+          finish(() => reject(new DeskError("SCRIPT_ERROR", msg.message, { logs })));
+          return;
+        case "call": {
+          const fn = Object.hasOwn(apiTable, msg.method) ? apiTable[msg.method] : undefined;
+          const reply = (r: ParentToWorker) => {
+            if (!settled) worker.postMessage(r);
+          };
+          if (!fn) {
+            reply({ type: "reply", id: msg.id, ok: false, error: { code: "UNKNOWN_METHOD", message: `Unknown desk method: ${msg.method}` } });
+            return;
+          }
+          fn(...msg.args).then(
+            (result) => reply({ type: "reply", id: msg.id, ok: true, result }),
+            (err: unknown) =>
+              reply({
+                type: "reply",
+                id: msg.id,
+                ok: false,
+                error: {
+                  code: err instanceof DeskError ? err.code : "INTERNAL_ERROR",
+                  message: errorMessage(err),
+                },
+              }),
+          );
+          return;
+        }
+      }
+    });
+
+    worker.on("error", (err) => {
+      finish(() => reject(new DeskError("SCRIPT_ERROR", errorMessage(err), { logs })));
+    });
+    worker.on("exit", (exitCode) => {
+      finish(() => reject(new DeskError("SCRIPT_ERROR", `Script worker exited unexpectedly (code ${exitCode})`, { logs })));
+    });
+  });
 }

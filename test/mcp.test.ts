@@ -1,9 +1,101 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startDaemon } from "../src/daemon/server.ts";
+
+function testConfig() {
+  const dir = mkdtempSync(join(tmpdir(), "agent-desk-test-"));
+  const port = 29880 + Math.floor(Math.random() * 1000);
+  return {
+    dir,
+    port,
+    config: {
+      runtimeDir: dir,
+      socketPath: join(dir, "deskd.sock"),
+      pidFile: join(dir, "deskd.pid"),
+      dataDir: dir,
+      workspaceProfileDir: join(dir, "profile"),
+      shotsDir: join(dir, "shots"),
+      httpHost: "127.0.0.1",
+      httpPort: port,
+    },
+  };
+}
+
+function rawRequest(
+  port: number,
+  opts: { method?: string; path?: string; headers?: Record<string, string>; body?: string },
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: "127.0.0.1", port, method: opts.method ?? "POST", path: opts.path ?? "/mcp", headers: opts.headers },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      },
+    );
+    req.on("error", reject);
+    req.end(opts.body);
+  });
+}
+
+function unixRpc(socketPath: string, method: string): Promise<{ ok: boolean }> {
+  return new Promise((resolve, reject) => {
+    const c = net.createConnection(socketPath);
+    let buf = "";
+    c.setEncoding("utf8");
+    c.on("connect", () => c.write(`${JSON.stringify({ id: "1", method, params: {} })}\n`));
+    c.on("data", (d) => {
+      buf += d;
+      if (buf.includes("\n")) {
+        c.end();
+        resolve(JSON.parse(buf.slice(0, buf.indexOf("\n"))));
+      }
+    });
+    c.on("error", reject);
+  });
+}
+
+describe("loopback HTTP hardening", () => {
+  it("rejects cross-origin, rebinding, and non-JSON requests; /rpc is gone", async () => {
+    const { dir, port, config } = testConfig();
+    const daemon = await startDaemon(config);
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const json = { "content-type": "application/json" };
+    try {
+      assert.equal(await rawRequest(port, { headers: { ...json, origin: "https://evil.test" }, body }), 403);
+      assert.equal(await rawRequest(port, { headers: { ...json, origin: "null" }, body }), 403);
+      assert.equal(await rawRequest(port, { headers: { ...json, host: "evil.test:" + port }, body }), 403);
+      assert.equal(await rawRequest(port, { headers: { "content-type": "text/plain" }, body }), 403);
+      assert.equal(await rawRequest(port, { headers: {}, body }), 403);
+      assert.equal(await rawRequest(port, { path: "/rpc", headers: json, body: "{}" }), 404);
+      assert.equal(await rawRequest(port, { headers: json, body }), 200);
+      assert.equal(await rawRequest(port, { headers: { ...json, host: `localhost:${port}`, origin: `http://localhost:${port}` }, body }), 200);
+    } finally {
+      await daemon.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a second daemon fails without breaking the first one's socket", async () => {
+    const { dir, port, config } = testConfig();
+    const first = await startDaemon(config);
+    try {
+      // Same HTTP port: fails on the port lock before touching the socket.
+      await assert.rejects(startDaemon(config), /EADDRINUSE/);
+      // Different port, same socket: refuses because the socket is live.
+      await assert.rejects(startDaemon({ ...config, httpPort: port + 1 }), /already serving/);
+      assert.equal((await unixRpc(config.socketPath, "space.list")).ok, true);
+    } finally {
+      await first.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("Streamable HTTP MCP server", () => {
   it("handles initialize, notifications/initialized, tools/list, status tool call, GET 405, and DELETE 204", async () => {

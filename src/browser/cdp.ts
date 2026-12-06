@@ -19,6 +19,7 @@ export interface CdpTargetInfo {
   title: string;
   url: string;
   attached?: boolean;
+  openerId?: string;
   browserContextId?: string;
 }
 

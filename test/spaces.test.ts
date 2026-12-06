@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { SpaceManager } from "../src/daemon/spaces.ts";
+import { SpaceManager, UNOWNED_SPACE } from "../src/daemon/spaces.ts";
 import { SpaceQueue } from "../src/daemon/queue.ts";
 import { sleep } from "../src/shared/util.ts";
 
@@ -30,21 +30,70 @@ describe("SpaceManager", () => {
     assert.equal(sm.resolveRef(t1.tabId, "e1"), 555);
     assert.equal(sm.resolveRef(t1.tabId, "@e99"), undefined);
   });
+
+  it("files unknown targets as unowned in both modes (never as an agent Space)", () => {
+    const sm = new SpaceManager();
+    sm.syncTargets("ephemeral", [{ targetId: "e-1", type: "page", url: "about:blank", title: "" }]);
+    assert.equal(sm.getSpaceTabs("ephemeral", "default").length, 0);
+    assert.equal(sm.getSpaceTabs("ephemeral", UNOWNED_SPACE).length, 1);
+  });
+
+  it("claiming a tab removes it from the previous owner's active slot", () => {
+    const sm = new SpaceManager();
+    const t = sm.registerTarget("ephemeral", "default", { targetId: "e-1", url: "about:blank" });
+    assert.equal(sm.getActiveTab("ephemeral", "default")?.tabId, t.tabId);
+    sm.claimTabForSpace(t.tabId, "foo");
+    assert.equal(sm.getActiveTab("ephemeral", "default"), undefined);
+    assert.equal(sm.getActiveTab("ephemeral", "foo")?.tabId, t.tabId);
+  });
+
+  it("registerTarget reclaims a target a concurrent sync filed as unowned", () => {
+    const sm = new SpaceManager();
+    // Space A created tgt-9, but Space B's syncTargets saw it first.
+    sm.syncTargets("workspace", [{ targetId: "tgt-9", type: "page", url: "about:blank", title: "" }]);
+    assert.equal(sm.getSpaceTabs("workspace", UNOWNED_SPACE).length, 1);
+    const tab = sm.registerTarget("workspace", "A", { targetId: "tgt-9", url: "about:blank" });
+    assert.equal(tab.space, "A");
+    assert.equal(sm.getActiveTab("workspace", "A")?.tabId, tab.tabId);
+    assert.equal(sm.getSpaceTabs("workspace", UNOWNED_SPACE).length, 0);
+  });
+
+  it("popups inherit their opener's Space", () => {
+    const sm = new SpaceManager();
+    const opener = sm.registerTarget("workspace", "A", { targetId: "tgt-1", url: "https://a.test" });
+    sm.syncTargets("workspace", [
+      { targetId: "tgt-1", type: "page", url: "https://a.test", title: "" },
+      { targetId: "tgt-2", type: "page", url: "https://sso.test", title: "", openerId: "tgt-1" },
+    ]);
+    const popup = sm.getSpaceTabs("workspace", "A").find((t) => t.targetId === "tgt-2");
+    assert.ok(popup);
+    // Popup does not steal the active slot.
+    assert.equal(sm.getActiveTab("workspace", "A")?.tabId, opener.tabId);
+  });
+
+  it("reports idle agent Spaces but never the unowned pool", () => {
+    const sm = new SpaceManager();
+    sm.registerTarget("workspace", "A", { targetId: "a" });
+    sm.registerTarget("workspace", UNOWNED_SPACE, { targetId: "h" });
+    const later = Date.now() + 10_000;
+    assert.deepEqual(sm.getIdleSpaces(5_000, later), [{ mode: "workspace", name: "A" }]);
+    assert.deepEqual(sm.getIdleSpaces(60_000, later), []);
+  });
 });
 
 describe("SpaceQueue", () => {
-  it("serializes same-space tasks and pauses mutating tasks until resumed", async () => {
+  it("serializes same-space tasks and pauses respectPause tasks until resumed", async () => {
     const q = new SpaceQueue();
     const order: string[] = [];
 
     q.pause("2FA");
-    const mutatingTask = q.run(
+    const pausedTask = q.run(
       "workspace:s1",
       async () => {
         order.push("mutating");
         return "done";
       },
-      { mutating: true },
+      { respectPause: true },
     );
 
     const readTask = q.run(
@@ -52,7 +101,7 @@ describe("SpaceQueue", () => {
       async () => {
         order.push("readonly");
       },
-      { mutating: false },
+      { respectPause: false },
     );
 
     await readTask;
@@ -60,7 +109,24 @@ describe("SpaceQueue", () => {
     assert.deepEqual(order, ["readonly"]);
 
     q.resume();
-    assert.equal(await mutatingTask, "done");
+    assert.equal(await pausedTask, "done");
     assert.deepEqual(order, ["readonly", "mutating"]);
+  });
+
+  it("runs same-key tasks in order and isolates failures", async () => {
+    const q = new SpaceQueue();
+    const order: number[] = [];
+    const a = q.run("k", async () => {
+      await sleep(20);
+      order.push(1);
+      throw new Error("boom");
+    });
+    const b = q.run("k", async () => {
+      order.push(2);
+      return "ok";
+    });
+    await assert.rejects(a, /boom/);
+    assert.equal(await b, "ok");
+    assert.deepEqual(order, [1, 2]);
   });
 });

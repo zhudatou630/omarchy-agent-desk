@@ -36,13 +36,21 @@ MCP (`src/mcp/http.ts`)  ── Streamable HTTP (http://127.0.0.1:19888/mcp) ─
 6. **Node native TS compatibility**:
    - Keep `erasableSyntaxOnly` + `verbatimModuleSyntax` clean (`import type`, no `enum`, no constructor parameter properties) so `node src/...ts` runs directly without a build step.
 
+## Security & Ownership Invariants
+
+- **Loopback HTTP is an attack surface** (any web page, incl. the agent's own Chrome, can POST to 127.0.0.1): `checkLocalRequest` in `src/daemon/server.ts` must keep rejecting non-loopback `Host`, foreign `Origin`, and non-`application/json` POSTs. Do not add unauthenticated HTTP endpoints (the old `/rpc` was removed); the CLI uses the 0600 Unix socket.
+- **`desk run` executes in a worker thread** (`src/browser/script-worker.ts`) so timeouts can `terminate()` it; `node:vm` is only for clean globals, not a security boundary.
+- **Tab ownership**: targets the daemon did not create belong to `UNOWNED_SPACE` ("human", reserved; clients cannot use it as a Space). Spaces only claim untouched `about:blank` tabs from that pool, and pick/claim/create runs under the per-mode ownership lock in `DeskCore.ensureTab`. Popups inherit their opener's Space.
+- **Pause**: any queue task that changes page/tab state or activates a tab (input, navigation, eval, screenshot, tab/space close) must use `{ respectPause: true }`.
+- **Single instance**: `startDaemon` binds the HTTP port first (acts as a lock) and refuses to unlink a live Unix socket.
+
 ## Adding a New Capability (Checklist)
 
 1. Implement the browser/desktop primitive in `src/browser/` or `src/hyprland/`.
 2. Expose a canonical RPC method in `DeskCore.invoke()` (`src/daemon/core.ts`).
 3. Wire thin wrappers in:
    - `src/cli/desk.ts` (CLI command + `--help`)
-   - `src/browser/runner.ts` + `script.run` in `src/daemon/core.ts` (if useful in `desk run`)
+   - `src/browser/script-api.ts` (`SCRIPT_API_METHODS` + `ScriptDeskApi`) + `script.run` in `src/daemon/core.ts` (if useful in `desk run`)
    - `src/mcp/http.ts` (`MCP_TOOLS` + `TOOL_TO_RPC`)
 4. Update `skill/SKILL.md` only if agents need to know about the new command/workflow.
 5. Add/update tests in `test/*.test.ts`.

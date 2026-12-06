@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CdpClient } from "./cdp.ts";
 import type { ActionResult } from "../shared/protocol.ts";
@@ -48,6 +48,24 @@ export async function getPageMeta(
   }
 }
 
+const PASSTHROUGH_SCHEMES = /^(about|data|blob|javascript|file|chrome|chrome-extension|view-source|mailto):/i;
+
+/**
+ * Add a scheme to bare inputs: local hosts (localhost, *.localhost, IPv4, [IPv6]) get http://,
+ * everything else https://. Note "localhost:3000" looks like a scheme to a naive regex.
+ */
+export function normalizeUrl(input: string): string {
+  const url = input.trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url) || PASSTHROUGH_SCHEMES.test(url)) return url;
+  const host = (url.startsWith("[") ? url.slice(0, url.indexOf("]") + 1) : url.split(/[/:?#]/, 1)[0]).toLowerCase();
+  const isLocal =
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
+    host.startsWith("[");
+  return `${isLocal ? "http" : "https"}://${url}`;
+}
+
 export async function navigatePage(
   cdp: CdpClient,
   sessionId: string,
@@ -55,17 +73,20 @@ export async function navigatePage(
   url: string,
   waitMs = 15_000,
 ): Promise<ActionResult> {
-  const normalizedUrl = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : `https://${url}`;
+  const normalizedUrl = normalizeUrl(url);
 
+  // Only count load events that arrive after Page.navigate answered, so a late event from the
+  // previous document cannot mark the new one as loaded.
+  let navigated = false;
   let loaded = false;
   const off = cdp.onEvent((ev) => {
-    if (ev.sessionId === sessionId && (ev.method === "Page.loadEventFired" || ev.method === "Page.domContentEventFired")) {
+    if (navigated && ev.sessionId === sessionId && (ev.method === "Page.loadEventFired" || ev.method === "Page.domContentEventFired")) {
       loaded = true;
     }
   });
 
   try {
-    const nav = await cdp.send<{ errorText?: string }>(
+    const nav = await cdp.send<{ errorText?: string; loaderId?: string }>(
       "Page.navigate",
       { url: normalizedUrl },
       sessionId,
@@ -82,7 +103,9 @@ export async function navigatePage(
       };
     }
 
-    const deadline = Date.now() + Math.min(waitMs, 10_000);
+    navigated = true;
+    // Same-document navigations (e.g. #hash changes) have no loaderId and fire no load event.
+    const deadline = nav.loaderId ? Date.now() + Math.min(waitMs, 10_000) : 0;
     while (!loaded && Date.now() < deadline) {
       await sleep(100);
     }
@@ -143,8 +166,15 @@ async function scrollAndMeasure(
         if (!r || r.width <= 0 || r.height <= 0) return { ok: false, reason: 'NOT_VISIBLE' };
         const x = Math.max(1, Math.min(window.innerWidth - 1, r.left + r.width / 2));
         const y = Math.max(1, Math.min(window.innerHeight - 1, r.top + r.height / 2));
-        const hit = document.elementFromPoint(x, y);
-        if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+        // Hit-test in el's own (shadow) root and compare through shadow boundaries; a plain
+        // document.elementFromPoint returns the shadow host and would report web components as covered.
+        const root = el.getRootNode();
+        const hit = (typeof root.elementFromPoint === 'function' ? root : document).elementFromPoint(x, y);
+        const composedContains = (outer, inner) => {
+          for (let n = inner; n; n = n.parentNode || n.host) if (n === outer) return true;
+          return false;
+        };
+        if (hit && !composedContains(el, hit) && !composedContains(hit, el)) {
           const label = hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '') +
             (typeof hit.className === 'string' && hit.className ? '.' + hit.className.trim().split(/\\s+/).slice(0, 2).join('.') : '');
           return { ok: false, reason: 'COVERED', coveredBy: label, x, y, width: r.width, height: r.height };
@@ -559,7 +589,7 @@ export async function waitForCondition(
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const check = await cdp.send<{ result?: { value?: boolean } }>(
+    const check = await cdp.send<{ result?: { value?: boolean }; exceptionDetails?: { exception?: { description?: string }; text?: string } }>(
       "Runtime.evaluate",
       {
         expression: `(() => {
@@ -576,6 +606,17 @@ export async function waitForCondition(
       sessionId,
       5000,
     );
+    if (check.exceptionDetails) {
+      // e.g. an invalid CSS selector: fail now instead of polling until the timeout.
+      const meta = await getPageMeta(cdp, sessionId);
+      return {
+        outcome: "refused",
+        tabId,
+        ...meta,
+        code: "WAIT_CONDITION_ERROR",
+        detail: check.exceptionDetails.exception?.description || check.exceptionDetails.text || "Condition threw",
+      };
+    }
     if (check.result?.value === true) {
       const meta = await getPageMeta(cdp, sessionId);
       return { outcome: "delivered", tabId, ...meta };
@@ -606,31 +647,43 @@ export async function captureScreenshot(
     // without stealing Hyprland OS focus (suppressed by window rule).
     await cdp.send("Target.activateTarget", { targetId: opts.targetId }, undefined, 3000).catch(() => {});
   }
+  // captureBeyondViewport alone still captures only the viewport; full page needs an explicit clip.
+  let clip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
+  if (opts.fullPage) {
+    const metrics = await cdp.send<{ cssContentSize?: { width: number; height: number } }>(
+      "Page.getLayoutMetrics",
+      {},
+      sessionId,
+      5000,
+    );
+    const size = metrics.cssContentSize;
+    if (size && size.width > 0 && size.height > 0) {
+      clip = { x: 0, y: 0, width: Math.ceil(size.width), height: Math.ceil(size.height), scale: 1 };
+    }
+  }
+  const shotParams = {
+    format: "png",
+    captureBeyondViewport: Boolean(opts.fullPage),
+    ...(clip ? { clip } : {}),
+  };
   let res: { data: string };
   try {
     res = await cdp.send<{ data: string }>(
       "Page.captureScreenshot",
-      {
-        format: "png",
-        captureBeyondViewport: Boolean(opts.fullPage),
-        fromSurface: true,
-      },
+      { ...shotParams, fromSurface: true },
       sessionId,
       6000,
     );
   } catch {
     res = await cdp.send<{ data: string }>(
       "Page.captureScreenshot",
-      {
-        format: "png",
-        captureBeyondViewport: Boolean(opts.fullPage),
-        fromSurface: false,
-      },
+      { ...shotParams, fromSurface: false },
       sessionId,
       8000,
     );
   }
 
+  if (!opts.outPath) pruneOldShots(shotsDir);
   const filePath =
     opts.outPath ||
     join(shotsDir, `${Date.now()}-${sanitizeFilename(tabId)}.png`);
@@ -644,6 +697,21 @@ export async function captureScreenshot(
     path: filePath,
     ...(opts.includeBase64 ? { base64: res.data } : {}),
   };
+}
+
+const SHOT_MAX_AGE_MS = 24 * 3_600_000;
+
+function pruneOldShots(shotsDir: string): void {
+  const cutoff = Date.now() - SHOT_MAX_AGE_MS;
+  try {
+    for (const name of readdirSync(shotsDir)) {
+      if (!name.endsWith(".png")) continue;
+      const file = join(shotsDir, name);
+      try {
+        if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
+      } catch {}
+    }
+  } catch {}
 }
 
 export async function setViewport(

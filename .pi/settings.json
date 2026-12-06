@@ -1,0 +1,19 @@
+{
+  "packages": [
+    {
+      "source": "git:github.com/DietrichGebert/ponytail",
+      "autoload": false,
+      "extensions": [
+        "+pi-extension/index.js"
+      ],
+      "skills": [
+        "+skills/ponytail/SKILL.md",
+        "+skills/ponytail-audit/SKILL.md",
+        "+skills/ponytail-debt/SKILL.md",
+        "+skills/ponytail-gain/SKILL.md",
+        "+skills/ponytail-help/SKILL.md",
+        "+skills/ponytail-review/SKILL.md"
+      ]
+    }
+  ]
+}

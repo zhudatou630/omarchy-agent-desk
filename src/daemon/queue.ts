@@ -1,3 +1,5 @@
+export const PAUSE_WAIT_MS = 120_000;
+
 export class SpaceQueue {
   private tails = new Map<string, Promise<unknown>>();
   private paused = false;
@@ -24,7 +26,7 @@ export class SpaceQueue {
     for (const wake of waiters) wake();
   }
 
-  async waitIfPaused(respectPause: boolean, timeoutMs = 120_000): Promise<void> {
+  async waitIfPaused(respectPause: boolean, timeoutMs = PAUSE_WAIT_MS): Promise<void> {
     if (!respectPause || !this.paused) return;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -44,13 +46,15 @@ export class SpaceQueue {
   async run<T>(
     key: string,
     fn: () => Promise<T>,
-    opts: { mutating?: boolean } = {},
+    // respectPause: block while a human has paused the desk. Set for anything that changes page/tab
+    // state or Chrome's visible tab (input, navigation, eval, screenshot's activateTarget, closing tabs).
+    opts: { respectPause?: boolean } = {},
   ): Promise<T> {
     const prev = this.tails.get(key) ?? Promise.resolve();
     const task = prev
       .catch(() => {})
       .then(async () => {
-        await this.waitIfPaused(Boolean(opts.mutating));
+        await this.waitIfPaused(Boolean(opts.respectPause));
         return await fn();
       });
 

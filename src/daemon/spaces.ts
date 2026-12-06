@@ -12,6 +12,10 @@ interface ManagedTab {
   refs: Map<string, number>;
 }
 
+// Owner of targets the daemon did not create (the user's own tabs, Chrome's initial tab, placeholders).
+// Agent Spaces may only claim untouched about:blank tabs from this pool; clients cannot use it as a Space name.
+export const UNOWNED_SPACE = "human";
+
 interface SpaceRecord {
   name: string;
   mode: BrowserMode;
@@ -46,6 +50,27 @@ export class SpaceManager {
       rec.lastUsedAt = Date.now();
     }
     return rec;
+  }
+
+  /** Mark a Space as used now (no-op if it does not exist). */
+  touch(mode: BrowserMode, space: string): void {
+    const rec = this.spaces.get(this.spaceKey(mode, space));
+    if (rec) rec.lastUsedAt = Date.now();
+  }
+
+  /** Agent Spaces not used for at least idleMs. */
+  getIdleSpaces(idleMs: number, now = Date.now()): Array<{ mode: BrowserMode; name: string }> {
+    const out: Array<{ mode: BrowserMode; name: string }> = [];
+    for (const sp of this.spaces.values()) {
+      if (sp.name !== UNOWNED_SPACE && now - sp.lastUsedAt >= idleMs) {
+        out.push({ mode: sp.mode, name: sp.name });
+      }
+    }
+    return out;
+  }
+
+  hasSpace(mode: BrowserMode, space: string): boolean {
+    return this.spaces.has(this.spaceKey(mode, space));
   }
 
   bindCdpEvents(mode: BrowserMode, cdp: CdpClient): void {
@@ -96,6 +121,10 @@ export class SpaceManager {
       const existing = this.tabsById.get(existingId)!;
       if (target.url !== undefined) existing.url = target.url;
       if (target.title !== undefined) existing.title = target.title;
+      // A concurrent syncTargets may have filed a target we just created as unowned; take it back.
+      if (existing.space === UNOWNED_SPACE && space !== UNOWNED_SPACE) {
+        return this.claimTabForSpace(existing.tabId, space, setActive);
+      }
       return existing;
     }
 
@@ -130,7 +159,7 @@ export class SpaceManager {
       }
     }
 
-    // Register unknown live tabs as owned by "human" (in workspace) or "default" (ephemeral)
+    // Register unknown live tabs: popups inherit their opener's Space, everything else is unowned.
     for (const target of liveTargets) {
       const existingId = this.tabIdByTarget.get(target.targetId);
       if (existingId) {
@@ -138,7 +167,9 @@ export class SpaceManager {
         tab.url = target.url;
         tab.title = target.title;
       } else {
-        const owner = mode === "workspace" ? "human" : "default";
+        const openerTabId = target.openerId ? this.tabIdByTarget.get(target.openerId) : undefined;
+        const opener = openerTabId ? this.tabsById.get(openerTabId) : undefined;
+        const owner = opener && opener.mode === mode ? opener.space : UNOWNED_SPACE;
         this.registerTarget(mode, owner, target, false);
       }
     }
@@ -154,11 +185,13 @@ export class SpaceManager {
 
     const sp = this.spaces.get(this.spaceKey(tab.mode, tab.space));
     if (sp && sp.activeTabId === tabId) {
-      const next = [...this.tabsById.values()].find(
-        (t) => t.mode === tab.mode && t.space === tab.space,
-      );
-      sp.activeTabId = next ? next.tabId : null;
+      this.pickNextActive(sp);
     }
+  }
+
+  private pickNextActive(sp: SpaceRecord): void {
+    const next = [...this.tabsById.values()].find((t) => t.mode === sp.mode && t.space === sp.name);
+    sp.activeTabId = next ? next.tabId : null;
   }
 
   getTab(tabId: string): ManagedTab | undefined {
@@ -185,7 +218,7 @@ export class SpaceManager {
     if (!tab || tab.mode !== mode) {
       throw new Error(`Tab '${tabId}' not found in mode '${mode}'`);
     }
-    if (!allowForeign && tab.space !== space && tab.space !== "human") {
+    if (!allowForeign && tab.space !== space && tab.space !== UNOWNED_SPACE) {
       throw new Error(
         `Tab '${tabId}' belongs to space '${tab.space}', not '${space}'. Pass allowForeign=true or specify space='${tab.space}'.`,
       );
@@ -195,12 +228,18 @@ export class SpaceManager {
     return tab;
   }
 
-  claimTabForSpace(tabId: string, space: string): ManagedTab {
+  claimTabForSpace(tabId: string, space: string, setActive = true): ManagedTab {
     const tab = this.tabsById.get(tabId);
     if (!tab) throw new Error(`Tab '${tabId}' not found`);
+    const prevSpace = tab.space;
     tab.space = space;
+    // The previous owner must not keep driving this tab through its activeTabId.
+    const prev = this.spaces.get(this.spaceKey(tab.mode, prevSpace));
+    if (prevSpace !== space && prev?.activeTabId === tabId) {
+      this.pickNextActive(prev);
+    }
     const sp = this.ensureSpace(tab.mode, space);
-    sp.activeTabId = tabId;
+    if (setActive || !sp.activeTabId) sp.activeTabId = tabId;
     return tab;
   }
 

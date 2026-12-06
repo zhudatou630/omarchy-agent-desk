@@ -1,9 +1,12 @@
 import type { DeskConfig } from "../shared/config.ts";
 import type { BrowserMode, SnapshotResult } from "../shared/protocol.ts";
+import { isAbsolute } from "node:path";
 import { normalizeSpaceName } from "../shared/util.ts";
+import { DeskError } from "../shared/errors.ts";
 import { BrowserLifecycle } from "./lifecycle.ts";
-import { SpaceManager } from "./spaces.ts";
+import { SpaceManager, UNOWNED_SPACE } from "./spaces.ts";
 import { SpaceQueue } from "./queue.ts";
+import type { CdpClient } from "../browser/cdp.ts";
 import { TelemetryStore } from "../browser/telemetry.ts";
 import { captureAxSnapshot, readPageText } from "../browser/snapshot.ts";
 import {
@@ -28,17 +31,9 @@ import {
   toggleSpecialWorkspace,
 } from "../hyprland/workspace.ts";
 
-export class DeskError extends Error {
-  code: string;
-  detail?: unknown;
+export { DeskError };
 
-  constructor(code: string, message: string, detail?: unknown) {
-    super(message);
-    this.name = "DeskError";
-    this.code = code;
-    this.detail = detail;
-  }
-}
+const SPACE_REAP_INTERVAL_MS = 10 * 60_000;
 
 export class DeskCore {
   readonly config: DeskConfig;
@@ -46,6 +41,12 @@ export class DeskCore {
   readonly lifecycle: BrowserLifecycle;
   readonly spaces: SpaceManager;
   readonly queue: SpaceQueue;
+  // Serializes "pick/claim/create a tab for a Space" per mode so two Spaces can never end up owning
+  // the same target (claim of an unowned blank tab racing with another Space's createTarget).
+  private readonly ownership = new SpaceQueue();
+  private readonly boundClients = new WeakSet<CdpClient>();
+  private readonly reaper: ReturnType<typeof setInterval>;
+  private reaping = false;
 
   constructor(config: DeskConfig) {
     this.config = config;
@@ -55,16 +56,31 @@ export class DeskCore {
     this.queue = new SpaceQueue();
 
     this.lifecycle.onClientReady((mode, cdp) => {
+      // The same CdpClient instance is reused across reconnects; bind its listener only once.
+      if (this.boundClients.has(cdp)) return;
+      this.boundClients.add(cdp);
       this.spaces.bindCdpEvents(mode, cdp);
     });
+
+    this.reaper = setInterval(() => void this.reapIdleSpaces(), SPACE_REAP_INTERVAL_MS);
+    this.reaper.unref();
   }
 
   private parseMode(raw: unknown): BrowserMode {
-    return raw === "ephemeral" ? "ephemeral" : "workspace";
+    if (raw === undefined || raw === null || raw === "" || raw === "workspace") return "workspace";
+    if (raw === "ephemeral") return "ephemeral";
+    throw new DeskError("INVALID_PARAMS", `Invalid mode '${String(raw)}' (expected 'workspace' or 'ephemeral')`);
   }
 
   private parseSpace(raw: unknown): string {
-    return normalizeSpaceName(raw);
+    const space = normalizeSpaceName(raw);
+    if (space === UNOWNED_SPACE) {
+      throw new DeskError(
+        "INVALID_PARAMS",
+        `'${UNOWNED_SPACE}' is reserved for tabs the agent does not own; pass tabId (or tab.use --claim) instead`,
+      );
+    }
+    return space;
   }
 
   private async ensureTab(
@@ -73,64 +89,76 @@ export class DeskCore {
     opts: { tabId?: string; createIfMissing?: boolean; newTab?: boolean; initialUrl?: string } = {},
   ) {
     const cdp = await this.lifecycle.ensureBrowser(mode);
-    const liveTargets = await cdp.getPageTargets();
-    this.spaces.syncTargets(mode, liveTargets);
+    this.spaces.syncTargets(mode, await cdp.getPageTargets());
+    this.spaces.touch(mode, space);
+    const initialUrl = opts.initialUrl || "about:blank";
 
+    const createOwnedTab = async () => {
+      const targetId = await cdp.createTarget(initialUrl);
+      return this.spaces.registerTarget(mode, space, { targetId, url: initialUrl, title: "" });
+    };
+
+    let tab;
     if (opts.newTab) {
-      const targetId = await cdp.createTarget(opts.initialUrl || "about:blank");
-      const tab = this.spaces.registerTarget(mode, space, {
-        targetId,
-        url: opts.initialUrl || "about:blank",
-        title: "",
-      });
-      const sessionId = await cdp.attachTarget(targetId);
-      return { cdp, tab, sessionId };
-    }
-
-    if (opts.tabId) {
-      const tab = this.spaces.getTab(opts.tabId);
+      tab = await this.ownership.run(`own:${mode}`, createOwnedTab);
+    } else if (opts.tabId) {
+      tab = this.spaces.getTab(opts.tabId);
       if (!tab || tab.mode !== mode) {
         throw new DeskError("TAB_NOT_FOUND", `Tab '${opts.tabId}' not found in mode '${mode}'`);
       }
-      if (tab.space !== space && tab.space !== "human") {
+      if (tab.space !== space && tab.space !== UNOWNED_SPACE) {
         throw new DeskError(
           "TAB_OWNED_BY_OTHER_SPACE",
           `Tab '${opts.tabId}' belongs to space '${tab.space}', not '${space}'`,
         );
       }
-      const sessionId = await cdp.attachTarget(tab.targetId);
-      return { cdp, tab, sessionId };
-    }
-
-    let tab = this.spaces.getActiveTab(mode, space);
-    if (!tab) {
-      // Reuse an empty initial about:blank tab if there's only one untouched tab and no spaces yet
-      const blankHuman =
-        mode === "workspace"
-          ? this.spaces
-              .getSpaceTabs(mode, "human")
-              .find((t) => t.url === "about:blank" || t.url === "chrome://newtab/")
-          : this.spaces.getSpaceTabs(mode, "default")[0];
-
-      if (blankHuman && (opts.createIfMissing ?? true)) {
-        tab = this.spaces.claimTabForSpace(blankHuman.tabId, space);
-      } else if (opts.createIfMissing ?? true) {
-        const targetId = await cdp.createTarget(opts.initialUrl || "about:blank");
-        tab = this.spaces.registerTarget(mode, space, {
-          targetId,
-          url: opts.initialUrl || "about:blank",
-          title: "",
+    } else {
+      tab = this.spaces.getActiveTab(mode, space);
+      if (!tab) {
+        if (!(opts.createIfMissing ?? true)) {
+          throw new DeskError(
+            "NO_ACTIVE_TAB",
+            `Space '${space}' has no open tab in mode '${mode}'. Call open or tab.new first.`,
+          );
+        }
+        tab = await this.ownership.run(`own:${mode}`, async () => {
+          const again = this.spaces.getActiveTab(mode, space);
+          if (again) return again;
+          // Reuse an untouched about:blank tab nobody owns (Chrome's initial tab, our placeholders).
+          const blank = this.spaces
+            .getSpaceTabs(mode, UNOWNED_SPACE)
+            .find((t) => t.url === "about:blank");
+          if (blank) return this.spaces.claimTabForSpace(blank.tabId, space);
+          return await createOwnedTab();
         });
-      } else {
-        throw new DeskError(
-          "NO_ACTIVE_TAB",
-          `Space '${space}' has no open tab in mode '${mode}'. Call open or tab.new first.`,
-        );
       }
     }
 
     const sessionId = await cdp.attachTarget(tab.targetId);
     return { cdp, tab, sessionId };
+  }
+
+  /** Close a Space's tabs in every mode where it exists (used when an MCP session ends). */
+  async releaseSpace(rawSpace: string): Promise<void> {
+    const space = normalizeSpaceName(rawSpace);
+    if (space === UNOWNED_SPACE) return;
+    for (const mode of ["workspace", "ephemeral"] as const) {
+      if (this.spaces.hasSpace(mode, space)) {
+        await this.invoke("space.close", { mode, space }).catch(() => {});
+      }
+    }
+  }
+
+  private async reapIdleSpaces(): Promise<void> {
+    if (this.reaping || this.queue.isPaused) return;
+    this.reaping = true;
+    try {
+      for (const { mode, name } of this.spaces.getIdleSpaces(this.config.spaceIdleMs)) {
+        await this.invoke("space.close", { mode, space: name }).catch(() => {});
+      }
+    } finally {
+      this.reaping = false;
+    }
   }
 
   private resolveRefOrThrow(tabId: string, ref: unknown): number {
@@ -181,11 +209,10 @@ export class DeskCore {
         const title = String(params.title || `Agent Desk [${space}]`);
         const pause = params.pause === true;
         if (pause) this.queue.pause(message);
-        const notified = await notifyHuman(
-          title,
-          `${message} (Press Super+Alt+A to toggle agent workspace)`,
-          "normal",
-        );
+        const hint = pause
+          ? "Agent is paused. Press Super+Alt+A to take over, then run 'desk resume' when done."
+          : "Press Super+Alt+A to toggle the agent workspace.";
+        const notified = await notifyHuman(title, `${message} (${hint})`, "normal");
         return { notified, paused: this.queue.isPaused, workspace: this.config.hyprWorkspace };
       }
 
@@ -225,13 +252,13 @@ export class DeskCore {
           }
           this.spaces.deleteSpaceRecord(mode, space);
           return { space, mode, closedTabs: closed };
-        });
+        }, { respectPause: true });
       }
 
       case "tab.list": {
-        const cdp = await this.lifecycle.ensureBrowser(mode);
-        const liveTargets = await cdp.getPageTargets();
-        this.spaces.syncTargets(mode, liveTargets);
+        // Listing must not launch Chrome as a side effect.
+        const cdp = this.lifecycle.getClientIfConnected(mode);
+        if (cdp) this.spaces.syncTargets(mode, await cdp.getPageTargets());
         const all = params.all === true;
         return {
           mode,
@@ -257,7 +284,7 @@ export class DeskCore {
             }
             return { outcome: "delivered", tabId: tab.tabId, url: tab.url, title: tab.title, space, mode };
           },
-          { mutating: true },
+          { respectPause: true },
         );
       }
 
@@ -303,7 +330,7 @@ export class DeskCore {
             this.spaces.forgetTarget(tab.targetId);
             return { closed: true, tabId: tab.tabId };
           },
-          { mutating: true },
+          { respectPause: true },
         );
       }
 
@@ -324,7 +351,7 @@ export class DeskCore {
             tab.refs.clear();
             return { ...res, space, mode };
           },
-          { mutating: true },
+          { respectPause: true },
         );
       }
 
@@ -396,7 +423,7 @@ export class DeskCore {
               force: params.force === true,
             });
           },
-          { mutating: true },
+          { respectPause: true },
         );
       }
 
@@ -411,7 +438,7 @@ export class DeskCore {
             const backendNodeId = this.resolveRefOrThrow(tab.tabId, params.ref);
             return await hoverNode(cdp, sessionId, tab.tabId, backendNodeId, { targetId: tab.targetId });
           },
-          { mutating: true },
+          { respectPause: true },
         );
       }
 
@@ -431,7 +458,7 @@ export class DeskCore {
               submit: params.submit === true,
             });
           },
-          { mutating: true },
+          { respectPause: true },
         );
       }
 
@@ -446,7 +473,7 @@ export class DeskCore {
             const backendNodeId = this.resolveRefOrThrow(tab.tabId, params.ref);
             return await selectOptionNode(cdp, sessionId, tab.tabId, backendNodeId, String(params.value ?? ""));
           },
-          { mutating: true },
+          { respectPause: true },
         );
       }
 
@@ -462,7 +489,7 @@ export class DeskCore {
             });
             return await pressKey(cdp, sessionId, tab.tabId, key, { targetId: tab.targetId });
           },
-          { mutating: true },
+          { respectPause: true },
         );
       }
 
@@ -476,7 +503,7 @@ export class DeskCore {
             });
             return await typeText(cdp, sessionId, tab.tabId, String(params.text ?? ""), { targetId: tab.targetId });
           },
-          { mutating: true },
+          { respectPause: true },
         );
       }
 
@@ -498,7 +525,7 @@ export class DeskCore {
               backendNodeId,
             });
           },
-          { mutating: true },
+          { respectPause: true },
         );
       }
 
@@ -514,7 +541,8 @@ export class DeskCore {
             });
             return await evalPage(cdp, sessionId, tab.tabId, expression);
           },
-          { mutating: false },
+          // eval can submit forms / mutate the page, so it must honor a human pause too.
+          { respectPause: true },
         );
       }
 
@@ -535,6 +563,10 @@ export class DeskCore {
       }
 
       case "page.screenshot": {
+        const outPath = typeof params.outPath === "string" && params.outPath ? params.outPath : undefined;
+        if (outPath && !isAbsolute(outPath)) {
+          throw new DeskError("INVALID_PARAMS", `'outPath' must be an absolute path (got '${outPath}')`);
+        }
         return await this.queue.run(queueKey, async () => {
           const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
             tabId: typeof params.tabId === "string" ? params.tabId : undefined,
@@ -542,11 +574,12 @@ export class DeskCore {
           });
           return await captureScreenshot(cdp, sessionId, tab.tabId, this.config.shotsDir, {
             targetId: tab.targetId,
-            outPath: typeof params.outPath === "string" ? params.outPath : undefined,
+            outPath,
             fullPage: params.fullPage === true,
             includeBase64: params.includeBase64 === true,
           });
-        });
+          // Screenshots activate the tab inside Chrome (visible to a human who took over), so honor pause.
+        }, { respectPause: true });
       }
 
       case "page.console": {
@@ -587,7 +620,7 @@ export class DeskCore {
               mobile: params.mobile === true,
             });
           },
-          { mutating: true },
+          { respectPause: true },
         );
       }
 
@@ -636,6 +669,7 @@ export class DeskCore {
   }
 
   async shutdown(): Promise<void> {
+    clearInterval(this.reaper);
     await this.lifecycle.shutdown();
   }
 }

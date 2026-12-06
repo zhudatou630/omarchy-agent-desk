@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { DeskCore, DeskError } from "../daemon/core.ts";
+import type { DeskCore } from "../daemon/core.ts";
+import { DeskError } from "../shared/errors.ts";
 import { errorMessage } from "../shared/util.ts";
 
 interface McpSession {
@@ -21,11 +22,13 @@ const SERVER_INFO = {
   version: "0.1.0",
 };
 
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
 const SERVER_INSTRUCTIONS = [
   "Omarchy Agent Desk: OS-isolated Chrome in Hyprland special:agent (mode='workspace', persistent logins, human-visible on Super+Alt+A) and on-demand headless Chrome (mode='ephemeral', clean localhost debugging).",
   "Every MCP session automatically gets its own isolated Space; pass 'space' to share or switch spaces.",
   "Workflow: open -> read (for text) or snapshot (for @eN refs) -> click/fill/select/press -> wait. Re-snapshot after DOM/navigation changes. Prefer script_run to batch multi-step interactions in a single call.",
-  "When login/2FA/CAPTCHA is required in workspace mode, call human_notify and wait for the user.",
+  "When login/2FA/CAPTCHA is required in workspace mode, call human_notify (pause=true blocks page actions until human_resume or 'desk resume').",
 ].join("\n");
 
 const COMMON_TARGET_PROPS = {
@@ -330,10 +333,23 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         message: { type: "string" },
         title: { type: "string" },
-        pause: { type: "boolean", description: "Pause mutating actions until resumed." },
+        pause: { type: "boolean", description: "Pause page actions (input, navigation, eval, screenshots) until human_resume." },
         space: COMMON_TARGET_PROPS.space,
       },
     },
+  },
+  {
+    name: "human_pause",
+    description: "Pause page actions for all Spaces (e.g. while the user takes over the agent Chrome). Read-only snapshot/read/wait still work.",
+    inputSchema: {
+      type: "object",
+      properties: { reason: { type: "string" } },
+    },
+  },
+  {
+    name: "human_resume",
+    description: "Resume page actions after a human_pause or human_notify(pause=true).",
+    inputSchema: { type: "object", properties: {} },
   },
 ];
 
@@ -361,6 +377,8 @@ const TOOL_TO_RPC: Record<string, string> = {
   viewport: "page.viewport",
   script_run: "script.run",
   human_notify: "human.notify",
+  human_pause: "human.pause",
+  human_resume: "human.resume",
 };
 
 function sendJson(
@@ -397,9 +415,25 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 4 * 1024 * 1024): P
 export class McpHttpHandler {
   private core: DeskCore;
   private sessions = new Map<string, McpSession>();
+  private readonly sessionIdleMs: number;
+  private readonly pruneTimer: ReturnType<typeof setInterval>;
 
-  constructor(core: DeskCore) {
+  constructor(core: DeskCore, sessionIdleMs = 12 * 3_600_000) {
     this.core = core;
+    this.sessionIdleMs = sessionIdleMs;
+    this.pruneTimer = setInterval(() => this.pruneSessions(), 10 * 60_000);
+    this.pruneTimer.unref();
+  }
+
+  /** Forget sessions idle longer than sessionIdleMs (their Spaces are reaped by DeskCore). */
+  pruneSessions(now = Date.now()): void {
+    for (const [id, s] of this.sessions) {
+      if (now - s.lastSeenAt >= this.sessionIdleMs) this.sessions.delete(id);
+    }
+  }
+
+  dispose(): void {
+    clearInterval(this.pruneTimer);
   }
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -413,7 +447,13 @@ export class McpHttpHandler {
 
     if (method === "DELETE") {
       const sid = String(req.headers["mcp-session-id"] || "");
-      if (sid) this.sessions.delete(sid);
+      if (sid) {
+        const session = this.sessions.get(sid);
+        this.sessions.delete(sid);
+        // Session ended: close its default Space's tabs so they don't pile up in persistent Chrome.
+        // Fire-and-forget; space.close may wait while the desk is paused.
+        void this.core.releaseSpace(session?.defaultSpace ?? `mcp-${sid.slice(0, 8)}`);
+      }
       res.writeHead(204);
       res.end();
       return;
@@ -468,10 +508,11 @@ export class McpHttpHandler {
       };
       this.sessions.set(sessionId, session);
 
+      const requested = msg.params?.protocolVersion;
       const requestedVersion =
-        typeof msg.params?.protocolVersion === "string"
-          ? msg.params.protocolVersion
-          : "2025-03-26";
+        typeof requested === "string" && SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
+          ? requested
+          : SUPPORTED_PROTOCOL_VERSIONS[0];
 
       sendJson(
         res,

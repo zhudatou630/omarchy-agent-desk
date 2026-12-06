@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import net from "node:net";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../shared/config.ts";
 import type { BrowserMode, RpcResponse } from "../shared/protocol.ts";
@@ -16,11 +16,15 @@ function defaultSpace(): string {
   return "default";
 }
 
+// Must exceed the daemon's worst case (pause wait 120s + script timeout 120s + queueing), otherwise
+// the CLI reports failure while the action still runs and agents retry into duplicate submissions.
+const RPC_TIMEOUT_MS = 300_000;
+
 function sendUnixRpc(
   socketPath: string,
   method: string,
   params: Record<string, unknown>,
-  timeoutMs = 90_000,
+  timeoutMs = RPC_TIMEOUT_MS,
 ): Promise<RpcResponse> {
   return new Promise((resolve, reject) => {
     const client = net.createConnection(socketPath);
@@ -31,7 +35,11 @@ function sendUnixRpc(
       if (!settled) {
         settled = true;
         client.destroy();
-        reject(new Error(`RPC '${method}' timed out after ${timeoutMs}ms`));
+        reject(
+          new Error(
+            `RPC '${method}' timed out after ${timeoutMs}ms; outcome unknown (deskd may still be running it). Check state before retrying.`,
+          ),
+        );
       }
     }, timeoutMs);
 
@@ -143,7 +151,7 @@ Commands:
   run [file.js | --code "..." | --stdin]   Run multi-step async JS script in 1 round-trip
   notify <message> [--pause]          Notify user on desktop (Super+Alt+A to inspect/take over)
   toggle                              Toggle Hyprland special:agent drawer
-  pause [reason] | resume             Pause/resume mutating agent actions
+  pause [reason] | resume             Pause/resume page actions (input, navigation, eval, screenshots)
   stop-browser                        Stop browser for selected mode`);
 }
 
@@ -169,7 +177,11 @@ function parseGlobalFlags(argv: string[]): ParsedGlobal {
     } else if (a === "--ephemeral") {
       mode = "ephemeral";
     } else if ((a === "--mode" || a === "-m") && argv[i + 1]) {
-      mode = argv[++i] === "ephemeral" ? "ephemeral" : "workspace";
+      const raw = argv[++i];
+      if (raw !== "workspace" && raw !== "ephemeral") {
+        throw new Error(`Invalid --mode '${raw}' (expected workspace or ephemeral)`);
+      }
+      mode = raw;
     } else if ((a === "--space" || a === "-s") && argv[i + 1]) {
       space = argv[++i];
     } else if ((a === "--tab" || a === "-t") && argv[i + 1]) {
@@ -340,9 +352,10 @@ async function main(): Promise<void> {
     case "shot":
     case "screenshot": {
       const fullPage = args.includes("--full");
-      const outPath = args.find((a) => !a.startsWith("-"));
+      const outArg = args.find((a) => !a.startsWith("-"));
       method = "page.screenshot";
-      params = { ...base, fullPage, ...(outPath ? { outPath } : {}) };
+      // The daemon requires absolute paths; resolve against the caller's cwd, not deskd's.
+      params = { ...base, fullPage, ...(outArg ? { outPath: resolve(outArg) } : {}) };
       break;
     }
 

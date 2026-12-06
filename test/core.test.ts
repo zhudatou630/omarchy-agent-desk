@@ -1,0 +1,196 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DeskCore } from "../src/daemon/core.ts";
+import { UNOWNED_SPACE } from "../src/daemon/spaces.ts";
+import { loadConfig } from "../src/shared/config.ts";
+import { DeskError } from "../src/shared/errors.ts";
+import { sleep } from "../src/shared/util.ts";
+import type { CdpClient, CdpEvent, CdpTargetInfo } from "../src/browser/cdp.ts";
+
+/** Minimal in-memory stand-in for CdpClient covering what DeskCore/actions use. */
+class FakeCdp {
+  targets: CdpTargetInfo[] = [];
+  createDelayMs = 0;
+  isConnected = true;
+  private n = 0;
+  private listeners = new Set<(ev: CdpEvent) => void>();
+
+  constructor(initialUrls: string[] = []) {
+    for (const url of initialUrls) this.targets.push(this.make(url));
+  }
+
+  private make(url: string): CdpTargetInfo {
+    return { targetId: `T${++this.n}`, type: "page", url, title: "" };
+  }
+
+  async getPageTargets() {
+    return this.targets.map((t) => ({ ...t }));
+  }
+
+  async createTarget(url = "about:blank") {
+    const t = this.make(url);
+    this.targets.push(t); // visible to getTargets before createTarget returns, like real Chrome
+    if (this.createDelayMs) await sleep(this.createDelayMs);
+    return t.targetId;
+  }
+
+  async closeTarget(id: string) {
+    this.targets = this.targets.filter((t) => t.targetId !== id);
+    return true;
+  }
+
+  async attachTarget(id: string) {
+    return `S-${id}`;
+  }
+
+  getTargetIdForSession(s: string) {
+    return s.slice(2);
+  }
+
+  onEvent(l: (ev: CdpEvent) => void) {
+    this.listeners.add(l);
+    return () => this.listeners.delete(l);
+  }
+
+  async send(method: string, params: Record<string, unknown> = {}, sessionId?: string) {
+    const target = this.targets.find((t) => `S-${t.targetId}` === sessionId);
+    if (method === "Page.navigate") {
+      if (target) target.url = String(params.url);
+      setTimeout(() => {
+        for (const l of this.listeners) l({ method: "Page.loadEventFired", params: {}, sessionId });
+      }, 1);
+      return { loaderId: "L1" };
+    }
+    if (method === "Runtime.evaluate") {
+      const expr = String(params.expression);
+      if (expr.includes("location.href")) return { result: { value: { url: target?.url ?? "", title: "" } } };
+      return { result: { value: 42 } };
+    }
+    return {};
+  }
+}
+
+function makeCore(fake: FakeCdp) {
+  const dir = mkdtempSync(join(tmpdir(), "agent-desk-core-"));
+  const core = new DeskCore({ ...loadConfig(), runtimeDir: dir, dataDir: dir, shotsDir: join(dir, "shots") });
+  const cdp = fake as unknown as CdpClient;
+  core.lifecycle.ensureBrowser = async () => cdp;
+  core.lifecycle.getClientIfConnected = () => cdp;
+  return {
+    core,
+    cleanup: async () => {
+      await core.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+const tabsOf = (core: DeskCore, space: string) =>
+  core.spaces.getSpaceTabs("workspace", space).map((t) => t.targetId).sort();
+
+describe("DeskCore", () => {
+  it("rejects invalid mode and the reserved unowned Space name", async () => {
+    const { core, cleanup } = makeCore(new FakeCdp(["about:blank"]));
+    try {
+      await assert.rejects(core.invoke("tab.list", { mode: "ephemral" }), (e: unknown) => e instanceof DeskError && e.code === "INVALID_PARAMS");
+      await assert.rejects(core.invoke("tab.list", { space: UNOWNED_SPACE }), (e: unknown) => e instanceof DeskError && e.code === "INVALID_PARAMS");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("gives concurrent Spaces distinct tabs (one claims the blank tab, one creates)", async () => {
+    const fake = new FakeCdp(["about:blank"]);
+    fake.createDelayMs = 30;
+    const { core, cleanup } = makeCore(fake);
+    try {
+      await Promise.all([
+        core.invoke("page.open", { space: "A", url: "https://a.test" }),
+        core.invoke("page.open", { space: "B", url: "https://b.test" }),
+      ]);
+      const a = tabsOf(core, "A");
+      const b = tabsOf(core, "B");
+      assert.equal(a.length, 1);
+      assert.equal(b.length, 1);
+      assert.notEqual(a[0], b[0]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("a tab created by Space A cannot be claimed by Space B mid-creation", async () => {
+    const fake = new FakeCdp(["https://user.test"]); // no reusable blank tab
+    fake.createDelayMs = 40;
+    const { core, cleanup } = makeCore(fake);
+    try {
+      const aNew = core.invoke("tab.new", { space: "A" });
+      await sleep(10); // A's target now exists in Chrome but createTarget hasn't returned
+      const bOpen = core.invoke("page.open", { space: "B", url: "https://b.test" });
+      await Promise.all([aNew, bOpen]);
+      const a = tabsOf(core, "A");
+      const b = tabsOf(core, "B");
+      assert.equal(a.length, 1);
+      assert.equal(b.length, 1);
+      assert.notEqual(a[0], b[0]);
+      assert.equal(core.spaces.getActiveTab("workspace", "A")?.targetId, a[0]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("never closes the last workspace tab (creates an unowned placeholder first)", async () => {
+    const fake = new FakeCdp(["about:blank"]);
+    const { core, cleanup } = makeCore(fake);
+    try {
+      await core.invoke("page.open", { space: "A", url: "https://a.test" });
+      await core.invoke("tab.close", { space: "A" });
+      assert.equal(fake.targets.length, 1);
+      assert.equal(fake.targets[0].url, "about:blank");
+      assert.equal(core.spaces.getSpaceTabs("workspace", UNOWNED_SPACE).length, 1);
+
+      await core.invoke("page.open", { space: "A", url: "https://a.test" });
+      await core.invoke("space.close", { space: "A" });
+      assert.equal(fake.targets.length, 1);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("holds page.eval while paused", async () => {
+    const { core, cleanup } = makeCore(new FakeCdp(["about:blank"]));
+    try {
+      await core.invoke("page.open", { space: "A", url: "https://a.test" });
+      core.invoke("human.pause", {});
+      let done = false;
+      const p = core.invoke("page.eval", { space: "A", expression: "1" }).then(() => (done = true));
+      await sleep(40);
+      assert.equal(done, false);
+      core.invoke("human.resume", {});
+      await p;
+      assert.equal(done, true);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("rejects relative screenshot paths and does not launch Chrome for tab.list", async () => {
+    const { core, cleanup } = makeCore(new FakeCdp(["about:blank"]));
+    try {
+      await assert.rejects(
+        core.invoke("page.screenshot", { space: "A", outPath: "out.png" }),
+        (e: unknown) => e instanceof DeskError && e.code === "INVALID_PARAMS",
+      );
+      core.lifecycle.getClientIfConnected = () => null;
+      core.lifecycle.ensureBrowser = async () => {
+        throw new Error("must not launch");
+      };
+      const res = (await core.invoke("tab.list", { space: "A" })) as { tabs: unknown[] };
+      assert.deepEqual(res.tabs, []);
+    } finally {
+      await cleanup();
+    }
+  });
+});

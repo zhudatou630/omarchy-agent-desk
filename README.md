@@ -11,7 +11,7 @@ OS-level Agent Workspace browser daemon, CLI, and Streamable HTTP MCP for **Omar
 - **Layer 3 · Single Daemon (`deskd`)**: Zero-dependency Node 26 native TypeScript daemon speaking flatten-mode Raw CDP, managing per-Space tab isolation, per-Space queues, AXTree `@eN` snapshots, telemetry ring-buffers, and `desk run` multi-step JS batching.
 - **Layer 4 · Dual Thin Clients**:
   - **`desk` CLI + shared `SKILL.md`**: Works uniformly across `agy` ACP, `pi-web`, Claude Code, Codex, and terminals via Unix Domain Socket (`$XDG_RUNTIME_DIR/agent-desk/deskd.sock`).
-  - **Streamable HTTP MCP (`http://127.0.0.1:19888/mcp`)**: Built directly into `deskd` for `pi-web` (`exposure: "codemode"`), sharing the exact same Spaces, browser, and locks.
+  - **Streamable HTTP MCP (`http://127.0.0.1:19888/mcp`)**: Built directly into `deskd` for `pi-web` (`exposure: "codemode"`), sharing the exact same Spaces, browser, and locks. Loopback-only and hardened against browser CSRF / DNS rebinding: requests need a loopback `Host`, no foreign `Origin`, and `Content-Type: application/json`.
 
 ## Quick Commands
 
