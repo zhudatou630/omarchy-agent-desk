@@ -31,6 +31,28 @@ describe("SpaceManager", () => {
     assert.equal(sm.resolveRef(t1.tabId, "@e99"), undefined);
   });
 
+  it("allocates stable monotonic refs per tab and never remaps stale refs on navigation", () => {
+    const sm = new SpaceManager();
+    const t = sm.registerTarget("workspace", "alpha", { targetId: "tgt-1", url: "https://a.test" });
+
+    // Same DOM node keeps its ref across snapshots; new nodes get monotonic refs.
+    const r1 = sm.allocateRef(t.tabId, 100);
+    const r2 = sm.allocateRef(t.tabId, 200);
+    assert.equal(r1, "@e1");
+    assert.equal(r2, "@e2");
+    assert.equal(sm.allocateRef(t.tabId, 200), "@e2");
+    assert.equal(sm.allocateRef(t.tabId, 300), "@e3");
+    assert.equal(sm.resolveRef(t.tabId, "@e1"), 100);
+    assert.equal(sm.resolveRef(t.tabId, "@e2"), 200);
+
+    // After navigation clearRefs, old refs fail cleanly and new refs do not reuse old numbers.
+    sm.clearRefs(t.tabId);
+    assert.equal(sm.resolveRef(t.tabId, "@e1"), undefined);
+    const rAfterNav = sm.allocateRef(t.tabId, 999);
+    assert.equal(rAfterNav, "@e4");
+    assert.equal(sm.resolveRef(t.tabId, "@e4"), 999);
+  });
+
   it("files unknown targets as unowned in both modes (never as an agent Space)", () => {
     const sm = new SpaceManager();
     sm.syncTargets("ephemeral", [{ targetId: "e-1", type: "page", url: "about:blank", title: "" }]);

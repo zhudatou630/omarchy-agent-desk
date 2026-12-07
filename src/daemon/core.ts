@@ -234,6 +234,10 @@ export class DeskCore {
 
     switch (method) {
       case "status": {
+        for (const m of ["workspace", "ephemeral"] as const) {
+          const cdp = await this.lifecycle.connectIfRunning(m).catch(() => null);
+          if (cdp) this.spaces.syncTargets(m, await cdp.getPageTargets().catch(() => []));
+        }
         const hypr = await getAgentWindowState(
           this.config.chromeClass,
           this.config.hyprWorkspace,
@@ -279,6 +283,10 @@ export class DeskCore {
       }
 
       case "space.list": {
+        for (const m of ["workspace", "ephemeral"] as const) {
+          const cdp = await this.lifecycle.connectIfRunning(m).catch(() => null);
+          if (cdp) this.spaces.syncTargets(m, await cdp.getPageTargets().catch(() => []));
+        }
         return { spaces: this.spaces.listSpaces() };
       }
 
@@ -297,8 +305,8 @@ export class DeskCore {
       }
 
       case "tab.list": {
-        // Listing must not launch Chrome as a side effect.
-        const cdp = this.lifecycle.getClientIfConnected(mode);
+        // Attach to an already-running Chrome if present, but never launch Chrome as a side effect.
+        const cdp = await this.lifecycle.connectIfRunning(mode).catch(() => null);
         if (cdp) this.spaces.syncTargets(mode, await cdp.getPageTargets());
         const all = params.all === true;
         return {
@@ -378,7 +386,7 @@ export class DeskCore {
             const res = await navigatePage(cdp, sessionId, tab.tabId, url);
             tab.url = res.url;
             tab.title = res.title;
-            tab.refs.clear();
+            this.spaces.clearRefs(tab.tabId);
             return { ...res, space, mode };
           },
           { respectPause: true },
@@ -394,6 +402,7 @@ export class DeskCore {
           const snap = await captureAxSnapshot(cdp, sessionId, {
             interactiveOnly: params.interactiveOnly === true,
             maxNodes: typeof params.maxNodes === "number" ? params.maxNodes : undefined,
+            allocateRef: (backendNodeId) => this.spaces.allocateRef(tab.tabId, backendNodeId),
           });
           const snapshotId = this.spaces.storeSnapshotRefs(tab.tabId, snap.refToBackendNodeId);
           const meta = await getPageMeta(cdp, sessionId);
@@ -414,6 +423,12 @@ export class DeskCore {
               role: n.role,
               name: n.name,
               ...(n.value !== undefined ? { value: n.value } : {}),
+              ...(n.checked !== undefined ? { checked: n.checked } : {}),
+              ...(n.disabled ? { disabled: true } : {}),
+              ...(n.expanded !== undefined ? { expanded: n.expanded } : {}),
+              ...(n.selected ? { selected: true } : {}),
+              ...(n.focused ? { focused: true } : {}),
+              ...(n.description ? { description: n.description } : {}),
             })),
           };
           return out;

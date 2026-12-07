@@ -55,6 +55,15 @@ export class BrowserLifecycle {
     return null;
   }
 
+  async connectIfRunning(mode: BrowserMode): Promise<CdpClient | null> {
+    const existing = this.getClientIfConnected(mode);
+    if (existing) return existing;
+    const port = mode === "workspace" ? this.config.workspaceCdpPort : this.config.ephemeralCdpPort;
+    const wsUrl = await this.probeWsUrl(port, 400);
+    if (!wsUrl) return null;
+    return await this.ensureBrowser(mode);
+  }
+
   async ensureBrowser(mode: BrowserMode): Promise<CdpClient> {
     let rt = this.runtimes.get(mode);
     if (rt?.cdp.isConnected) {
@@ -89,10 +98,10 @@ export class BrowserLifecycle {
     return await runtime.connecting;
   }
 
-  private async probeWsUrl(port: number): Promise<string | null> {
+  private async probeWsUrl(port: number, timeoutMs = 1200): Promise<string | null> {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
-        signal: AbortSignal.timeout(1200),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) return null;
       const data = (await res.json()) as { webSocketDebuggerUrl?: string };

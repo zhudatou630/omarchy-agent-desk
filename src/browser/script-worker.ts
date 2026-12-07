@@ -3,7 +3,13 @@
 // Not a security boundary: callers are already trusted (same user via 0600 socket / guarded loopback HTTP).
 import vm from "node:vm";
 import { parentPort, workerData } from "node:worker_threads";
-import { SCRIPT_API_METHODS, type ParentToWorker, type WorkerToParent } from "./script-api.ts";
+import {
+  SCRIPT_API_METHODS,
+  SCRIPT_API_OPTION_SPECS,
+  type ParentToWorker,
+  type ScriptApiMethod,
+  type WorkerToParent,
+} from "./script-api.ts";
 
 const port = parentPort!;
 const { code, space, mode } = workerData as { code: string; space: string; mode: string };
@@ -38,9 +44,65 @@ function call(method: string, args: unknown[]): Promise<unknown> {
   });
 }
 
+function validateOptions(method: ScriptApiMethod, args: unknown[]): void {
+  const spec = SCRIPT_API_OPTION_SPECS[method];
+  if (!spec) return;
+  const opts = args[spec.argIndex];
+  if (opts === undefined || opts === null) return;
+  if (typeof opts !== "object" || Array.isArray(opts)) {
+    throw new Error(`Invalid options for page.${method}(): expected an object`);
+  }
+  const allowed = new Set(spec.keys);
+  for (const key of Object.keys(opts as Record<string, unknown>)) {
+    if (!allowed.has(key)) {
+      const hint = spec.hints?.[key];
+      const suggestion = hint ? ` Did you mean '${hint}'?` : "";
+      const err = new Error(
+        `Unknown option '${key}' for page.${method}().${suggestion} Valid options: ${spec.keys.join(", ")}`,
+      ) as Error & { code?: string };
+      err.code = "INVALID_PARAMS";
+      throw err;
+    }
+  }
+}
+
+function unwrapActionResult(method: ScriptApiMethod, res: unknown): unknown {
+  if (res && typeof res === "object" && "outcome" in res) {
+    const r = res as { outcome?: unknown; code?: unknown; detail?: unknown; data?: unknown };
+    if (r.outcome === "refused") {
+      const code = typeof r.code === "string" && r.code ? r.code : "ACTION_REFUSED";
+      const detail = typeof r.detail === "string" && r.detail ? r.detail : `page.${method}() was refused`;
+      const err = new Error(`[${code}] ${detail}`) as Error & { code?: string };
+      err.code = code;
+      throw err;
+    }
+    if (method === "eval") {
+      return r.data;
+    }
+  }
+  return res;
+}
+
 const api: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
 for (const name of SCRIPT_API_METHODS) {
-  api[name] = (...args: unknown[]) => call(name, args);
+  if (name === "eval") {
+    api[name] = async (fnOrExpr: unknown, ...rest: unknown[]) => {
+      if (typeof fnOrExpr === "function") {
+        const serializedArgs = rest
+          .map((a) => (a === undefined ? "undefined" : JSON.stringify(a)))
+          .join(",");
+        const expr = `(${Function.prototype.toString.call(fnOrExpr)})(${serializedArgs})`;
+        return unwrapActionResult("eval", await call("eval", [expr]));
+      }
+      validateOptions("eval", [fnOrExpr, ...rest]);
+      return unwrapActionResult("eval", await call("eval", [fnOrExpr, ...rest]));
+    };
+  } else {
+    api[name] = async (...args: unknown[]) => {
+      validateOptions(name, args);
+      return unwrapActionResult(name, await call(name, args));
+    };
+  }
 }
 
 const fmt = (args: unknown[]) =>

@@ -48,6 +48,32 @@ export interface ScriptDeskApi {
   notifyHuman: (message: string) => Promise<unknown>;
 }
 
+export interface ScriptOptionSpec {
+  argIndex: number;
+  keys: readonly string[];
+  hints?: Readonly<Record<string, string>>;
+}
+
+// Single source of truth for `desk run` option validation in script-worker.ts.
+export const SCRIPT_API_OPTION_SPECS: Partial<Record<ScriptApiMethod, ScriptOptionSpec>> = {
+  open: { argIndex: 1, keys: ["newTab", "tabId"], hints: { new: "newTab" } },
+  snapshot: { argIndex: 0, keys: ["interactiveOnly", "maxNodes", "tabId"], hints: { interactive: "interactiveOnly", max: "maxNodes" } },
+  read: { argIndex: 0, keys: ["maxChars", "tabId"], hints: { max: "maxChars" } },
+  click: { argIndex: 1, keys: ["button", "clickCount", "force", "tabId"], hints: { right: "button", double: "clickCount" } },
+  fill: { argIndex: 2, keys: ["clear", "submit", "tabId"] },
+  select: { argIndex: 2, keys: ["tabId"] },
+  hover: { argIndex: 1, keys: ["tabId"] },
+  press: { argIndex: 1, keys: ["tabId"] },
+  type: { argIndex: 1, keys: ["tabId"] },
+  scroll: { argIndex: 0, keys: ["deltaY", "deltaX", "ref", "tabId"], hints: { y: "deltaY", x: "deltaX" } },
+  eval: { argIndex: 1, keys: ["tabId"] },
+  wait: { argIndex: 0, keys: ["timeMs", "text", "urlContains", "selector", "timeoutMs", "tabId"], hints: { ms: "timeMs", timeout: "timeoutMs", url: "urlContains" } },
+  screenshot: { argIndex: 0, keys: ["outPath", "fullPage", "tabId"], hints: { full: "fullPage", path: "outPath" } },
+  tabs: { argIndex: 0, keys: ["all"] },
+  console: { argIndex: 0, keys: ["onlyErrors", "limit", "clear", "tabId"], hints: { errorsOnly: "onlyErrors", errors: "onlyErrors" } },
+  viewport: { argIndex: 2, keys: ["deviceScaleFactor", "mobile", "tabId"], hints: { dpr: "deviceScaleFactor" } },
+};
+
 // Compile-time guard: SCRIPT_API_METHODS and ScriptDeskApi must list the same names.
 type _MissingFromList = Exclude<keyof ScriptDeskApi, ScriptApiMethod>;
 type _MissingFromApi = Exclude<ScriptApiMethod, keyof ScriptDeskApi>;

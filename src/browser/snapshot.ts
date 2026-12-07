@@ -102,6 +102,7 @@ export interface PrunedSnapshot {
 export interface SnapshotOptions {
   interactiveOnly?: boolean;
   maxNodes?: number;
+  allocateRef?: (backendNodeId: number) => string;
 }
 
 export function buildSnapshotFromAxTree(
@@ -159,9 +160,10 @@ export function buildSnapshotFromAxTree(
 
     const isInteractive =
       !node.ignored &&
+      role !== "StaticText" &&
       !SKIP_WRAPPER_ROLES.has(role) &&
       typeof node.backendDOMNodeId === "number" &&
-      (INTERACTIVE_ROLES.has(role) || editable || (focusable && role !== "StaticText"));
+      (INTERACTIVE_ROLES.has(role) || editable || focusable);
 
     // Skip duplicate StaticText that just repeats its interactive parent's label
     if (role === "StaticText" && ancestorInteractiveName && name === ancestorInteractiveName) {
@@ -177,7 +179,12 @@ export function buildSnapshotFromAxTree(
 
     let nextDepth = depth;
     if (shouldEmit) {
-      const ref = isInteractive ? `@e${refCounter++}` : "";
+      const ref =
+        isInteractive && typeof node.backendDOMNodeId === "number"
+          ? opts.allocateRef
+            ? opts.allocateRef(node.backendDOMNodeId)
+            : `@e${refCounter++}`
+          : "";
       const safeValue = valueRaw
         ? isPasswordField(node, role, name)
           ? "***"
@@ -264,7 +271,21 @@ export async function readPageText(
     {
       expression: `(() => {
         const root = document.querySelector('main, article, [role="main"]') || document.body;
-        const text = (root ? root.innerText : '') || '';
+        const mainText = (root ? root.innerText : '') || '';
+        // Active ARIA dialogs/modals/alerts often render as portals outside <main>.
+        const overlaySel = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open], [role="alert"], [role="status"]';
+        const candidates = Array.from(document.querySelectorAll(overlaySel)).filter((el) => {
+          if (root && root !== document.body && root.contains(el)) return false;
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        const topOverlays = candidates.filter((el) => !candidates.some((other) => other !== el && other.contains(el)));
+        const overlayParts = topOverlays.map((el) => (el.innerText || '').trim()).filter(Boolean);
+        const text = overlayParts.length > 0
+          ? '[Dialog / Overlay]\\n' + overlayParts.join('\\n---\\n') + '\\n\\n' + mainText
+          : mainText;
         return { url: location.href, title: document.title || '', text };
       })()`,
       returnByValue: true,

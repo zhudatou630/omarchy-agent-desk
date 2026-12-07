@@ -59,7 +59,7 @@ class FakeCdp {
     return () => this.listeners.delete(l);
   }
 
-  async send(method: string, params: Record<string, unknown> = {}, sessionId?: string) {
+  async send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<Record<string, unknown>> {
     const target = this.targets.find((t) => `S-${t.targetId}` === sessionId);
     if (method === "Page.navigate") {
       if (target) target.url = String(params.url);
@@ -80,7 +80,14 @@ class FakeCdp {
 
 function makeCore(fake: FakeCdp) {
   const dir = mkdtempSync(join(tmpdir(), "agent-desk-core-"));
-  const core = new DeskCore({ ...loadConfig(), runtimeDir: dir, dataDir: dir, shotsDir: join(dir, "shots") });
+  const core = new DeskCore({
+    ...loadConfig(),
+    workspaceCdpPort: 1,
+    ephemeralCdpPort: 1,
+    runtimeDir: dir,
+    dataDir: dir,
+    shotsDir: join(dir, "shots"),
+  });
   const cdp = fake as unknown as CdpClient;
   core.lifecycle.ensureBrowser = async () => cdp;
   core.lifecycle.getClientIfConnected = () => cdp;
@@ -232,6 +239,80 @@ describe("DeskCore", () => {
       };
       const res = (await core.invoke("tab.list", { space: "A" })) as { tabs: unknown[] };
       assert.deepEqual(res.tabs, []);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("preserves AXTree state fields in snapshot refs and keeps refs stable across snapshots", async () => {
+    const fake = new FakeCdp(["about:blank"]);
+    let axCall = 0;
+    const origSend = fake.send.bind(fake);
+    fake.send = async (method: string, params: Record<string, unknown> = {}, sessionId?: string) => {
+      if (method === "Accessibility.getFullAXTree") {
+        axCall++;
+        if (axCall === 1) {
+          return {
+            nodes: [
+              { nodeId: "1", role: { value: "RootWebArea" }, childIds: ["2", "3"] },
+              {
+                nodeId: "2",
+                role: { value: "option" },
+                name: { value: "Agent Platform API" },
+                description: { value: "Restricted by org policy" },
+                properties: [
+                  { name: "disabled", value: { value: true } },
+                  { name: "selected", value: { value: false } },
+                ],
+                backendDOMNodeId: 701,
+              },
+              {
+                nodeId: "3",
+                role: { value: "checkbox" },
+                name: { value: "Include credits" },
+                properties: [{ name: "checked", value: { value: "true" } }],
+                backendDOMNodeId: 702,
+              },
+            ],
+          };
+        }
+        // Second snapshot removes node 701 and inserts node 703 before 702: 702 must keep @e2, 703 gets @e3.
+        return {
+          nodes: [
+            { nodeId: "1", role: { value: "RootWebArea" }, childIds: ["4", "3"] },
+            { nodeId: "4", role: { value: "button" }, name: { value: "Delete" }, backendDOMNodeId: 703 },
+            {
+              nodeId: "3",
+              role: { value: "checkbox" },
+              name: { value: "Include credits" },
+              properties: [{ name: "checked", value: { value: "true" } }],
+              backendDOMNodeId: 702,
+            },
+          ],
+        };
+      }
+      return await origSend(method, params, sessionId);
+    };
+
+    const { core, cleanup } = makeCore(fake);
+    try {
+      await core.invoke("page.open", { space: "A", url: "https://a.test" });
+      const s1 = (await core.invoke("page.snapshot", { space: "A", interactiveOnly: true })) as {
+        refs: Array<{ ref: string; name: string; disabled?: boolean; checked?: boolean; description?: string }>;
+      };
+      assert.equal(s1.refs[0].ref, "@e1");
+      assert.equal(s1.refs[0].disabled, true);
+      assert.equal(s1.refs[0].description, "Restricted by org policy");
+      assert.equal(s1.refs[1].ref, "@e2");
+      assert.equal(s1.refs[1].checked, true);
+
+      const s2 = (await core.invoke("page.snapshot", { space: "A", interactiveOnly: true })) as {
+        refs: Array<{ ref: string; name: string }>;
+      };
+      const del = s2.refs.find((r) => r.name === "Delete");
+      const chk = s2.refs.find((r) => r.name === "Include credits");
+      assert.equal(del?.ref, "@e3");
+      assert.equal(chk?.ref, "@e2");
     } finally {
       await cleanup();
     }

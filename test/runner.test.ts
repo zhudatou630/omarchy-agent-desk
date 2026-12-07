@@ -70,4 +70,52 @@ describe("runDeskScript", () => {
     await sleep(150);
     assert.equal(calls.length, after);
   });
+
+  it("supports function arguments in page.eval and unwraps ActionResult.data", async () => {
+    const captured: string[] = [];
+    const api = fakeApi([]);
+    api.eval = async (expression: string) => {
+      captured.push(expression);
+      return { outcome: "delivered", tabId: "t1", url: "https://a.test", title: "A", data: { sum: 7 } };
+    };
+    const out = await runDeskScript(
+      `const res = await page.eval((a, b) => a + b, 3, 4);
+       return res;`,
+      api,
+      meta,
+    );
+    assert.deepEqual(out.result, { sum: 7 });
+    assert.equal(captured.length, 1);
+    assert.match(captured[0], /^\(\(a, b\) => a \+ b\)\(3,4\)$/);
+  });
+
+  it("throws on outcome === 'refused' and rejects unknown option keys with suggestions", async () => {
+    const api = fakeApi([]);
+    api.click = async () => ({
+      outcome: "refused",
+      tabId: "t1",
+      url: "https://a.test",
+      title: "A",
+      code: "COVERED",
+      detail: "Target is covered by div.modal",
+    });
+
+    const out = await runDeskScript(
+      `const errs = [];
+       try { await page.click("@e1"); } catch (e) { errs.push({ code: e.code, msg: e.message }); }
+       try { await page.read({ max: 100 }); } catch (e) { errs.push({ code: e.code, msg: e.message }); }
+       try { await page.console({ errorsOnly: true }); } catch (e) { errs.push({ code: e.code, msg: e.message }); }
+       return errs;`,
+      api,
+      meta,
+    );
+    const errs = out.result as Array<{ code: string; msg: string }>;
+    assert.equal(errs.length, 3);
+    assert.equal(errs[0].code, "COVERED");
+    assert.match(errs[0].msg, /div\.modal/);
+    assert.equal(errs[1].code, "INVALID_PARAMS");
+    assert.match(errs[1].msg, /Did you mean 'maxChars'\?/);
+    assert.equal(errs[2].code, "INVALID_PARAMS");
+    assert.match(errs[2].msg, /Did you mean 'onlyErrors'\?/);
+  });
 });

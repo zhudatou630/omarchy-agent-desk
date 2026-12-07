@@ -61,6 +61,12 @@ export interface SnapshotResult {
     role: string;
     name: string;
     value?: string;
+    checked?: boolean | "mixed";
+    disabled?: boolean;
+    expanded?: boolean;
+    selected?: boolean;
+    focused?: boolean;
+    description?: string;
   }>;
 }
 

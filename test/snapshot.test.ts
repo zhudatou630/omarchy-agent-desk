@@ -30,16 +30,46 @@ describe("buildSnapshotFromAxTree", () => {
     assert.equal(snap.text.split("Submit").length - 1, 1);
   });
 
-  it("supports interactiveOnly mode", () => {
+  it("supports interactiveOnly mode and never assigns refs to editable StaticText", () => {
     const raw: RawAxNode[] = [
-      { nodeId: "1", role: { value: "RootWebArea" }, childIds: ["2", "3"] },
+      { nodeId: "1", role: { value: "RootWebArea" }, childIds: ["2", "3", "4"] },
       { nodeId: "2", role: { value: "StaticText" }, name: { value: "Some paragraph" } },
-      { nodeId: "3", role: { value: "link" }, name: { value: "Docs" }, backendDOMNodeId: 201 },
+      {
+        nodeId: "3",
+        role: { value: "StaticText" },
+        name: { value: "Inherited editable text" },
+        properties: [{ name: "editable", value: { value: "plaintext" } }],
+        backendDOMNodeId: 200,
+      },
+      { nodeId: "4", role: { value: "link" }, name: { value: "Docs" }, backendDOMNodeId: 201 },
     ];
 
     const snap = buildSnapshotFromAxTree(raw, { interactiveOnly: true });
     assert.equal(snap.nodes.length, 1);
+    assert.equal(snap.nodes[0].role, "link");
     assert.ok(!snap.text.includes("Some paragraph"));
+    assert.ok(!snap.text.includes("Inherited editable text"));
     assert.ok(snap.text.includes('[@e1] link "Docs"'));
+  });
+
+  it("supports custom stable ref allocator", () => {
+    const raw: RawAxNode[] = [
+      { nodeId: "1", role: { value: "RootWebArea" }, childIds: ["2", "3"] },
+      { nodeId: "2", role: { value: "button" }, name: { value: "Save" }, backendDOMNodeId: 500 },
+      { nodeId: "3", role: { value: "button" }, name: { value: "Delete" }, backendDOMNodeId: 600 },
+    ];
+    const seen = new Map<number, string>([[600, "@e9"]]);
+    let next = 10;
+    const snap = buildSnapshotFromAxTree(raw, {
+      allocateRef: (id) => {
+        const cur = seen.get(id);
+        if (cur) return cur;
+        const fresh = `@e${next++}`;
+        seen.set(id, fresh);
+        return fresh;
+      },
+    });
+    assert.equal(snap.nodes[0].ref, "@e10");
+    assert.equal(snap.nodes[1].ref, "@e9");
   });
 });

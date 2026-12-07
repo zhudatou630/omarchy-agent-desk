@@ -507,8 +507,10 @@ async function main(): Promise<void> {
   } else if (method === "page.read" && r && typeof r.text === "string") {
     console.log(`# [${r.tabId}] ${r.title || "(untitled)"} — ${r.url}`);
     console.log(r.text);
-  } else if (method === "page.screenshot" && r && typeof r.path === "string") {
+  } else if (method === "page.screenshot" && r && typeof r.path === "string" && r.path) {
     console.log(r.path);
+  } else if (method === "script.run" && r && Array.isArray(r.logs) && r.logs.length === 0) {
+    console.log(JSON.stringify(r.result, null, 2));
   } else {
     console.log(JSON.stringify(resp.result, null, 2));
   }

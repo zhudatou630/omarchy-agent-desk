@@ -9,7 +9,9 @@ interface ManagedTab {
   url: string;
   title: string;
   snapshotId: number;
+  nextRefNum: number;
   refs: Map<string, number>;
+  backendToRef: Map<number, string>;
 }
 
 // Owner of targets the daemon did not create (the user's own tabs, Chrome's initial tab, placeholders).
@@ -86,7 +88,7 @@ export class SpaceManager {
             const tab = this.tabsById.get(tabId);
             if (tab) {
               if (tab.url !== info.url) {
-                tab.refs.clear();
+                this.clearTabRefs(tab);
               }
               tab.url = info.url;
               tab.title = info.title;
@@ -101,7 +103,7 @@ export class SpaceManager {
             const tabId = this.tabIdByTarget.get(targetId);
             const tab = tabId ? this.tabsById.get(tabId) : undefined;
             if (tab) {
-              tab.refs.clear();
+              this.clearTabRefs(tab);
               if (frame?.url) tab.url = frame.url;
             }
           }
@@ -137,7 +139,9 @@ export class SpaceManager {
       url: target.url || "about:blank",
       title: target.title || "",
       snapshotId: 0,
+      nextRefNum: 1,
       refs: new Map(),
+      backendToRef: new Map(),
     };
     this.tabsById.set(tabId, tab);
     this.tabIdByTarget.set(target.targetId, tabId);
@@ -298,11 +302,39 @@ export class SpaceManager {
     }
   }
 
+  private clearTabRefs(tab: ManagedTab): void {
+    tab.refs.clear();
+    tab.backendToRef.clear();
+  }
+
+  clearRefs(tabId: string): void {
+    const tab = this.tabsById.get(tabId);
+    if (tab) this.clearTabRefs(tab);
+  }
+
+  /**
+   * Stable per-tab ref allocation: the same DOM node keeps its @eN across snapshots on the
+   * same document, and monotonic numbering ensures a stale ref never collides with a new element.
+   */
+  allocateRef(tabId: string, backendNodeId: number): string {
+    const tab = this.tabsById.get(tabId);
+    if (!tab) throw new Error(`Tab '${tabId}' not found`);
+    const existing = tab.backendToRef.get(backendNodeId);
+    if (existing) return existing;
+    const ref = `@e${tab.nextRefNum++}`;
+    tab.backendToRef.set(backendNodeId, ref);
+    tab.refs.set(ref, backendNodeId);
+    return ref;
+  }
+
   storeSnapshotRefs(tabId: string, refs: Map<string, number>): number {
     const tab = this.tabsById.get(tabId);
     if (!tab) throw new Error(`Tab '${tabId}' not found`);
     tab.snapshotId += 1;
-    tab.refs = refs;
+    for (const [ref, backendNodeId] of refs.entries()) {
+      tab.refs.set(ref, backendNodeId);
+      tab.backendToRef.set(backendNodeId, ref);
+    }
     return tab.snapshotId;
   }
 

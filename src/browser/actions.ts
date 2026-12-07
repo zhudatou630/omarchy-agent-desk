@@ -80,7 +80,7 @@ export async function navigatePage(
   let navigated = false;
   let loaded = false;
   const off = cdp.onEvent((ev) => {
-    if (navigated && ev.sessionId === sessionId && (ev.method === "Page.loadEventFired" || ev.method === "Page.domContentEventFired")) {
+    if (navigated && ev.sessionId === sessionId && ev.method === "Page.loadEventFired") {
       loaded = true;
     }
   });
@@ -201,6 +201,7 @@ export async function clickNode(
   opts: { targetId?: string; button?: "left" | "right" | "middle"; clickCount?: number; force?: boolean } = {},
 ): Promise<ActionResult> {
   await ensureTargetActive(cdp, opts.targetId);
+  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId, 2000).catch(() => {});
   const objectId = await resolveObjectId(cdp, sessionId, backendNodeId);
   if (!objectId) {
     const meta = await getPageMeta(cdp, sessionId);
@@ -233,6 +234,23 @@ export async function clickNode(
   const clickCount = opts.clickCount || 1;
 
   const buttonsMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
+  const probeDomFallback = button === "left" && clickCount === 1;
+  if (probeDomFallback) {
+    await cdp.send(
+      "Runtime.evaluate",
+      {
+        expression: `(() => {
+          if (window.__deskClickHandler) window.removeEventListener('click', window.__deskClickHandler, true);
+          window.__deskClickSeen = false;
+          window.__deskClickHandler = (e) => { if (e && e.isTrusted) window.__deskClickSeen = true; };
+          window.addEventListener('click', window.__deskClickHandler, true);
+        })()`,
+      },
+      sessionId,
+      2000,
+    ).catch(() => {});
+  }
+
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId);
   for (let i = 1; i <= clickCount; i++) {
     await cdp.send(
@@ -240,16 +258,48 @@ export async function clickNode(
       { type: "mousePressed", x, y, button, buttons: buttonsMask, clickCount: i },
       sessionId,
     );
+    await sleep(25);
     await cdp.send(
       "Input.dispatchMouseEvent",
       { type: "mouseReleased", x, y, button, buttons: 0, clickCount: i },
       sessionId,
     );
   }
-  await sleep(120);
+
+  let via: "cdp" | "dom" = "cdp";
+  if (probeDomFallback) {
+    // If Chromium/Wayland dropped the synthetic mouse input (no trusted click observed while
+    // the element is still connected), fall back to el.click() without risking double-clicks.
+    const check = await cdp.send<{ result?: { value?: { seen: boolean; fallback: boolean } } }>(
+      "Runtime.callFunctionOn",
+      {
+        objectId,
+        returnByValue: true,
+        functionDeclaration: `function() {
+          if (window.__deskClickHandler) {
+            window.removeEventListener('click', window.__deskClickHandler, true);
+            delete window.__deskClickHandler;
+          }
+          const seen = Boolean(window.__deskClickSeen);
+          delete window.__deskClickSeen;
+          if (!seen && this && this.isConnected && typeof this.click === 'function') {
+            this.click();
+            return { seen: false, fallback: true };
+          }
+          return { seen, fallback: false };
+        }`,
+      },
+      sessionId,
+      3000,
+    ).catch(() => null);
+    if (check?.result?.value?.fallback) {
+      via = "dom";
+    }
+  }
+  await sleep(100);
 
   const meta = await getPageMeta(cdp, sessionId);
-  return { outcome: "delivered", tabId, ...meta, data: { x, y } };
+  return { outcome: "delivered", tabId, ...meta, data: via === "dom" ? { x, y, via } : { x, y } };
 }
 
 export async function hoverNode(
@@ -260,6 +310,7 @@ export async function hoverNode(
   opts: { targetId?: string } = {},
 ): Promise<ActionResult> {
   await ensureTargetActive(cdp, opts.targetId);
+  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId, 2000).catch(() => {});
   const objectId = await resolveObjectId(cdp, sessionId, backendNodeId);
   if (!objectId) {
     const meta = await getPageMeta(cdp, sessionId);
@@ -288,6 +339,7 @@ export async function fillNode(
   opts: { targetId?: string; clear?: boolean; submit?: boolean } = {},
 ): Promise<ActionResult> {
   await ensureTargetActive(cdp, opts.targetId);
+  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId, 2000).catch(() => {});
   const objectId = await resolveObjectId(cdp, sessionId, backendNodeId);
   if (!objectId) {
     const meta = await getPageMeta(cdp, sessionId);
@@ -305,6 +357,7 @@ export async function fillNode(
         const el = this;
         if (!el || !el.isConnected) return { ok: false, reason: 'DETACHED' };
         if (el.disabled) return { ok: false, reason: 'DISABLED' };
+        if (!el.isContentEditable && !('value' in el)) return { ok: false, reason: 'NOT_FILLABLE' };
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         el.focus();
         if (shouldClear) {
@@ -342,10 +395,11 @@ export async function fillNode(
   // fall back to native value setter + InputEvent so React/Vue/vanilla forms still receive the text.
   if (text.length > 0) {
     await cdp.send("Input.insertText", { text }, sessionId);
-    await cdp.send(
+    const verify = await cdp.send<{ result?: { value?: { ok: boolean; value?: string } } }>(
       "Runtime.callFunctionOn",
       {
         objectId,
+        returnByValue: true,
         arguments: [{ value: text }, { value: clear }],
         functionDeclaration: `function(val, wasCleared) {
           const el = this;
@@ -359,13 +413,27 @@ export async function fillNode(
               else el.value = nextVal;
               el.dispatchEvent(new InputEvent('input', { bubbles: true, data: val, inputType: 'insertText' }));
             }
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            const actual = String(el.value ?? '');
+            return { ok: actual.length > 0, value: actual };
           }
           el.dispatchEvent(new Event('change', { bubbles: true }));
+          return { ok: true };
         }`,
       },
       sessionId,
       3000,
-    ).catch(() => {});
+    ).catch(() => null);
+    if (verify?.result?.value && !verify.result.value.ok) {
+      const meta = await getPageMeta(cdp, sessionId);
+      return {
+        outcome: "refused",
+        tabId,
+        ...meta,
+        code: "VALUE_MISMATCH",
+        detail: `Input did not accept value (current value: ${JSON.stringify(verify.result.value.value ?? "")})`,
+      };
+    }
   } else {
     await cdp.send(
       "Runtime.callFunctionOn",
@@ -640,12 +708,13 @@ export async function captureScreenshot(
   tabId: string,
   shotsDir: string,
   opts: { targetId?: string; outPath?: string; fullPage?: boolean; includeBase64?: boolean } = {},
-): Promise<ActionResult & { path: string; base64?: string }> {
+): Promise<ActionResult & { path?: string; base64?: string }> {
   ensureDir(shotsDir, 0o700);
   if (opts.targetId) {
     // Activate tab inside Chrome so hidden Wayland compositor flushes fresh surface frames
     // without stealing Hyprland OS focus (suppressed by window rule).
     await cdp.send("Target.activateTarget", { targetId: opts.targetId }, undefined, 3000).catch(() => {});
+    await sleep(80);
   }
   // captureBeyondViewport alone still captures only the viewport; full page needs an explicit clip.
   let clip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
@@ -663,24 +732,27 @@ export async function captureScreenshot(
   }
   const shotParams = {
     format: "png",
+    fromSurface: true,
     captureBeyondViewport: Boolean(opts.fullPage),
     ...(clip ? { clip } : {}),
   };
   let res: { data: string };
   try {
-    res = await cdp.send<{ data: string }>(
-      "Page.captureScreenshot",
-      { ...shotParams, fromSurface: true },
-      sessionId,
-      6000,
-    );
-  } catch {
-    res = await cdp.send<{ data: string }>(
-      "Page.captureScreenshot",
-      { ...shotParams, fromSurface: false },
-      sessionId,
-      8000,
-    );
+    res = await cdp.send<{ data: string }>("Page.captureScreenshot", shotParams, sessionId, 8000);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/timed out/i.test(msg)) {
+      const meta = await getPageMeta(cdp, sessionId);
+      return {
+        outcome: "refused",
+        tabId,
+        ...meta,
+        code: "SCREENSHOT_TIMEOUT",
+        detail:
+          "Page.captureScreenshot timed out after 8000ms (the hidden special:agent window may not be producing compositor frames; toggle Super+Alt+A or retry).",
+      };
+    }
+    throw err;
   }
 
   if (!opts.outPath) pruneOldShots(shotsDir);
