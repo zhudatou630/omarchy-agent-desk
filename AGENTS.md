@@ -1,6 +1,6 @@
 # AGENTS.md — omarchy-agent-desk
 
-Guidelines and architectural invariants for maintaining `/home/calmabacus/omarchy-agent-desk`.
+Guidelines and architectural invariants for maintaining `omarchy-agent-desk`.
 
 ## Architecture Overview
 
@@ -69,9 +69,8 @@ MCP (`src/mcp/http.ts`)  ── Streamable HTTP (http://127.0.0.1:19888/mcp) ─
 # Unit & MCP HTTP tests
 npm test
 
-# Strict type check (if @types/node is available via pi-web or local devDeps)
-/home/calmabacus/pi-web/node_modules/.bin/tsc -p tsconfig.json \
-  --typeRoots /home/calmabacus/pi-web/node_modules/@types --noEmit
+# Strict type check (requires typescript and @types/node)
+npx --no-install tsc -p tsconfig.json --noEmit
 
 # Apply daemon changes
 systemctl --user restart agent-desk.service

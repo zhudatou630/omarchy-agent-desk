@@ -5,7 +5,7 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/home/calmabacus/.local/share/mise/installs/node/latest/bin/node /home/calmabacus/omarchy-agent-desk/src/daemon/server.ts
+ExecStart=/usr/bin/env node %h/omarchy-agent-desk/src/daemon/server.ts
 Restart=on-failure
 RestartSec=2
 Environment=NODE_ENV=production
