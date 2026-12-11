@@ -622,4 +622,70 @@ describe("DeskCore", () => {
       await cleanup();
     }
   });
+
+  it("browser.open ensures workspace Chrome, opens optional URL as human tab, and shows special:agent idempotently", async () => {
+    const fake = new FakeCdp(["about:blank"]);
+    const { core, cleanup } = makeCore(fake);
+    const evalCalls: string[] = [];
+    let specialVisible = false;
+    core.desktop.getExec = () => ({
+      isHyprlandAvailable: async () => true,
+      runFile: async (_file: string, args: string[]) => {
+        if (args[0] === "clients") {
+          return { stdout: JSON.stringify([{ pid: 123, class: "omarchy-agent-chrome", initialClass: "omarchy-agent-chrome", title: "Chrome", workspace: { id: -99, name: "special:agent" } }]), stderr: "" };
+        }
+        if (args[0] === "activewindow") {
+          return { stdout: JSON.stringify({}), stderr: "" };
+        }
+        if (args[0] === "monitors") {
+          return { stdout: JSON.stringify([{ specialWorkspace: specialVisible ? { id: -99, name: "special:agent" } : { id: 0, name: "" } }]), stderr: "" };
+        }
+        if (args[0] === "eval") {
+          evalCalls.push(args[1]);
+          if (args[1].includes("toggle_special")) specialVisible = !specialVisible;
+          return { stdout: "ok\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      runFileSync: () => ({ status: 0, stdout: "", stderr: "" }),
+      spawnStdin: async () => ({ exitCode: 0 }),
+      readProcessCgroup: () => null,
+    });
+
+    try {
+      // Ephemeral mode is rejected
+      await assert.rejects(
+        core.invoke("browser.open", { mode: "ephemeral" }),
+        (e: unknown) => e instanceof DeskError && e.code === "INVALID_PARAMS",
+      );
+
+      // First call reveals hidden drawer and focuses Agent Chrome without creating an extra tab
+      const first = (await core.invoke("browser.open", {})) as {
+        connected: boolean;
+        shown: boolean;
+        tabId?: string;
+      };
+      assert.equal(first.connected, true);
+      assert.equal(first.shown, true);
+      assert.equal(first.tabId, undefined);
+      assert.equal(evalCalls.filter((c) => c.includes("toggle_special")).length, 1);
+      assert.equal(evalCalls.filter((c) => c.includes("hl.dsp.focus")).length, 1);
+
+      // Second call while drawer is already visible does NOT toggle it closed, and opens URL in human pool
+      const second = (await core.invoke("browser.open", { url: "github.com" })) as {
+        connected: boolean;
+        shown: boolean;
+        tabId?: string;
+        url?: string;
+      };
+      assert.equal(second.connected, true);
+      assert.equal(second.shown, true);
+      assert.equal(second.url, "https://github.com");
+      assert.ok(second.tabId);
+      assert.equal(core.spaces.getTab(second.tabId)?.space, UNOWNED_SPACE);
+      assert.equal(evalCalls.filter((c) => c.includes("toggle_special")).length, 1);
+    } finally {
+      await cleanup();
+    }
+  });
 });

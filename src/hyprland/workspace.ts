@@ -45,6 +45,30 @@ export async function toggleSpecialWorkspace(
   return stdout.trim() === "ok";
 }
 
+export async function showAgentWorkspace(
+  chromeClass: string,
+  workspace = "special:agent",
+  exec: DesktopExec = defaultDesktopExec,
+): Promise<{ shown: boolean; windowOpen: boolean }> {
+  const state = await getAgentWindowState(chromeClass, workspace, exec);
+  if (!state.hyprlandAvailable) {
+    return { shown: false, windowOpen: false };
+  }
+  let shown = state.specialVisible;
+  if (!shown) {
+    shown = await toggleSpecialWorkspace(workspace, exec);
+  }
+  if (shown) {
+    const target = luaQuote(`class:^${chromeClass}$`);
+    await exec
+      .runFile("hyprctl", ["eval", `hl.dispatch(hl.dsp.focus({ window = ${target} }))`], {
+        timeoutMs: 2000,
+      })
+      .catch(() => {});
+  }
+  return { shown, windowOpen: state.windowOpen };
+}
+
 export async function getAgentWindowState(
   chromeClass: string,
   hyprWorkspace = "special:agent",

@@ -427,6 +427,19 @@ describe("parseCliCommand", () => {
     assert.equal(spaceCloseExplicit.method, "space.close");
     assert.equal(spaceCloseExplicit.params.mode, "ephemeral");
 
+    const browserCmd = await parseCliCommand(["browser"]);
+    assert.equal(browserCmd.method, "browser.open");
+    assert.equal(browserCmd.params.url, undefined);
+
+    const browserWithUrl = await parseCliCommand(["browser", "https://github.com"]);
+    assert.equal(browserWithUrl.method, "browser.open");
+    assert.equal(browserWithUrl.params.url, "https://github.com");
+
+    await assert.rejects(
+      parseCliCommand(["browser", "https://a.test", "https://b.test"]),
+      /Usage: desk browser \[url\]/,
+    );
+
     const help = await parseCliCommand(["--help"]);
     assert.equal(help.help, true);
   });

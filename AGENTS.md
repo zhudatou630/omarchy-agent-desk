@@ -68,6 +68,7 @@ MCP (`src/mcp/http.ts`)  ── Streamable HTTP (http://127.0.0.1:19888/mcp) ─
 ## System Integration Map
 
 - Binary symlink: `~/.local/bin/desk` -> `bin/desk`
+- Desktop launcher symlink: `~/.local/share/applications/omarchy-agent-chrome.desktop` -> `desktop/omarchy-agent-chrome.desktop`
 - Systemd user unit: `~/.config/systemd/user/agent-desk.service` -> `systemd/agent-desk.service`
 - Hyprland config: `~/.config/hypr/hyprland.lua` loads `hypr/agent-desk.lua` (`Super + Alt + A` toggles `special:agent`)
 - Shared Skill symlinks: `~/.agents/skills/agent-desk`, `~/.pi/agent/skills/agent-desk`, `~/.gemini/config/skills/agent-desk` -> `skill/`

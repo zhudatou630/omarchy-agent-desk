@@ -17,6 +17,7 @@ import {
   getPageMeta,
   hoverNode,
   navigatePage,
+  normalizeUrl,
   pressKey,
   scrollPage,
   selectOptionNode,
@@ -32,6 +33,7 @@ import {
 import {
   getAgentWindowState,
   notifyHuman,
+  showAgentWorkspace,
   toggleSpecialWorkspace,
 } from "../hyprland/workspace.ts";
 import {
@@ -536,6 +538,48 @@ export class DeskCore {
           hyprland: hypr,
           spaces: this.spaces.listSpaces(),
           desktopSpaces: this.desktop.listSpaces(),
+        };
+      }
+
+      case "browser.open": {
+        if (mode !== "workspace") {
+          throw new DeskError(
+            "INVALID_PARAMS",
+            "'browser.open' is only supported in workspace mode (ephemeral mode is headless)",
+          );
+        }
+        const cdp = await this.lifecycle.ensureBrowser("workspace", true);
+        const rawUrl = typeof params.url === "string" ? params.url.trim() : "";
+        let openedTabId: string | undefined;
+        let openedUrl: string | undefined;
+        if (rawUrl) {
+          openedUrl = normalizeUrl(rawUrl);
+          const targetId = await cdp.createTarget(openedUrl);
+          await cdp
+            .send("Target.activateTarget", { targetId }, undefined, 3000)
+            .catch(() => {});
+          const targets = await cdp.getPageTargets().catch(() => null);
+          if (targets !== null) this.spaces.syncTargets("workspace", targets);
+          openedTabId = this.spaces
+            .listTabs("workspace", undefined, true)
+            .find((t) => t.targetId === targetId)?.tabId;
+        } else {
+          const targets = await cdp.getPageTargets().catch(() => null);
+          if (targets !== null) this.spaces.syncTargets("workspace", targets);
+        }
+        const hypr = await showAgentWorkspace(
+          this.config.chromeClass,
+          this.config.hyprWorkspace,
+          this.desktop.getExec(),
+        );
+        return {
+          connected: true,
+          mode: "workspace",
+          workspace: this.config.hyprWorkspace,
+          shown: hypr.shown,
+          windowOpen: hypr.windowOpen,
+          ...(openedTabId ? { tabId: openedTabId } : {}),
+          ...(openedUrl ? { url: openedUrl } : {}),
         };
       }
 

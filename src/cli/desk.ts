@@ -207,6 +207,7 @@ Shared & lifecycle commands:
   spaces | space close [name]
   run [file.js | --code "..." | --stdin]   Run multi-step async JS script (page.* + desktop.*)
   notify <message> [--pause]          Notify user on desktop (Super+Alt+A to inspect/take over)
+  browser [url]                       Start Agent Chrome (with CDP) and show special:agent
   toggle                              Toggle Hyprland special:agent drawer
   pause [reason] | resume             Pause/resume mutating actions
   stop-browser                        Stop browser for selected mode`);
@@ -1422,6 +1423,17 @@ export async function parseCliCommand(
         json: parsed.json,
         method: "human.notify",
         params: { ...base, message: msg, pause: Boolean(values.pause) },
+      };
+    }
+
+    case "browser": {
+      const { positionals } = parseCommandFlags("browser", args, {});
+      if (positionals.length > 1) throw new Error("Usage: desk browser [url]");
+      const url = positionals[0];
+      return {
+        json: parsed.json,
+        method: "browser.open",
+        params: { ...base, ...(url ? { url } : {}) },
       };
     }
 

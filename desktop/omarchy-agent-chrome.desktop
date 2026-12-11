@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Name=Agent Chrome
+Comment=Launch Agent Desk Chrome (with CDP) in special:agent
+Exec=desk browser %U
+Icon=google-chrome
+StartupWMClass=omarchy-agent-chrome
+Terminal=false
+Type=Application
+Categories=Network;WebBrowser;
