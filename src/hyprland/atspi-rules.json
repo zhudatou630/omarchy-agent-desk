@@ -1,0 +1,37 @@
+{
+  "noiseActionPrefixes": [
+    "clipboard.",
+    "selection.",
+    "window.",
+    "misc."
+  ],
+  "noiseActionsExact": [
+    "link.copy",
+    "menu.popup",
+    "text.clear",
+    "listitem.scroll-to",
+    "default.activate",
+    "set focus"
+  ],
+  "virtualizedItemRoles": [
+    "list item",
+    "tree item",
+    "table row",
+    "table cell",
+    "option"
+  ],
+  "nameSynthesisRoles": [
+    "list item",
+    "tree item",
+    "table row",
+    "page tab",
+    "button",
+    "push button",
+    "toggle button",
+    "menu button",
+    "menu item",
+    "check box",
+    "radio button",
+    "combo box"
+  ]
+}

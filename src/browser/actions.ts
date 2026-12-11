@@ -1,7 +1,8 @@
 import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { CdpClient } from "./cdp.ts";
 import type { ActionResult } from "../shared/protocol.ts";
+import { DeskError } from "../shared/errors.ts";
 import { ensureDir, pruneOldShots, sanitizeFilename, sleep } from "../shared/util.ts";
 
 interface KeySpec {
@@ -27,6 +28,46 @@ const KEY_MAP: Record<string, KeySpec> = {
   PageUp: { key: "PageUp", code: "PageUp", windowsVirtualKeyCode: 33 },
   PageDown: { key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34 },
 };
+
+const KEY_LOOKUP: Record<string, KeySpec> = {
+  ...Object.fromEntries(Object.entries(KEY_MAP).map(([k, v]) => [k.toLowerCase(), v])),
+  return: KEY_MAP.Enter,
+  esc: KEY_MAP.Escape,
+  del: KEY_MAP.Delete,
+  up: KEY_MAP.ArrowUp,
+  down: KEY_MAP.ArrowDown,
+  left: KEY_MAP.ArrowLeft,
+  right: KEY_MAP.ArrowRight,
+  " ": KEY_MAP.Space,
+  "+": { key: "+", code: "Equal", windowsVirtualKeyCode: 187, text: "+" },
+};
+
+function parseKeyChord(chord: string): { modifiers: number; mainKey: string } {
+  let modifiers = 0;
+  let rest = chord;
+
+  if (rest === "+" || rest === " ") {
+    return { modifiers: 0, mainKey: rest };
+  }
+
+  while (true) {
+    const plusIdx = rest.indexOf("+");
+    if (plusIdx === -1) break;
+    const head = rest.slice(0, plusIdx).trim().toLowerCase();
+    const tail = rest.slice(plusIdx + 1);
+    if (tail.length === 0) break;
+    if (head === "alt") modifiers |= 1;
+    else if (head === "ctrl" || head === "control") modifiers |= 2;
+    else if (head === "meta" || head === "cmd" || head === "super") modifiers |= 4;
+    else if (head === "shift") modifiers |= 8;
+    else break;
+    rest = tail;
+  }
+
+  const trimmed = rest.trim();
+  const mainKey = trimmed === "" && rest.length > 0 ? " " : trimmed;
+  return { modifiers, mainKey };
+}
 
 export async function getPageMeta(
   cdp: CdpClient,
@@ -75,18 +116,74 @@ export async function navigatePage(
 ): Promise<ActionResult> {
   const normalizedUrl = normalizeUrl(url);
 
-  // Only count load events that arrive after Page.navigate answered, so a late event from the
-  // previous document cannot mark the new one as loaded.
+  // Track navigation/load event order from before Page.navigate starts so fast pages (data:,
+  // localhost, cached) whose Page.loadEventFired arrives before Page.navigate resolves are not
+  // dropped, while stale load events from the previous document cannot prematurely finish load.
+  let seq = 0;
   let navigated = false;
   let loaded = false;
+  let targetLoaderId: string | undefined;
+  let targetFrameId: string | undefined;
+  let lastTopLoaderId: string | undefined;
+  let lastLoadSeq = -1;
+  const frameNavSeq = new Map<string, number>();
+  const frameIdByLoader = new Map<string, string>();
+  const frameStopSeq = new Map<string, number>();
+  let wakeLoad: (() => void) | null = null;
+
+  const markLoaded = () => {
+    loaded = true;
+    if (wakeLoad) {
+      const fn = wakeLoad;
+      wakeLoad = null;
+      fn();
+    }
+  };
+
   const off = cdp.onEvent((ev) => {
-    if (navigated && ev.sessionId === sessionId && ev.method === "Page.loadEventFired") {
-      loaded = true;
+    if (ev.sessionId !== sessionId) return;
+    if (ev.method === "Page.frameNavigated") {
+      const frame = ev.params.frame as { id?: string; parentId?: string; loaderId?: string } | undefined;
+      if (frame && !frame.parentId && typeof frame.loaderId === "string") {
+        lastTopLoaderId = frame.loaderId;
+        frameNavSeq.set(frame.loaderId, ++seq);
+        if (typeof frame.id === "string") frameIdByLoader.set(frame.loaderId, frame.id);
+      }
+      return;
+    }
+    if (ev.method === "Page.frameStoppedLoading") {
+      const fid = typeof ev.params.frameId === "string" ? ev.params.frameId : undefined;
+      if (fid) {
+        frameStopSeq.set(fid, ++seq);
+        if (
+          navigated &&
+          targetLoaderId &&
+          targetFrameId &&
+          fid === targetFrameId &&
+          lastTopLoaderId === targetLoaderId &&
+          frameNavSeq.has(targetLoaderId)
+        ) {
+          markLoaded();
+        }
+      }
+      return;
+    }
+    if (ev.method === "Page.loadEventFired") {
+      lastLoadSeq = ++seq;
+      if (navigated) {
+        if (!targetLoaderId || (frameNavSeq.has(targetLoaderId) && lastTopLoaderId === targetLoaderId)) {
+          markLoaded();
+        } else if (wakeLoad) {
+          const fn = wakeLoad;
+          wakeLoad = null;
+          fn();
+        }
+      }
     }
   });
 
   try {
-    const nav = await cdp.send<{ errorText?: string; loaderId?: string }>(
+    const nav = await cdp.send<{ errorText?: string; loaderId?: string; frameId?: string }>(
       "Page.navigate",
       { url: normalizedUrl },
       sessionId,
@@ -103,13 +200,92 @@ export async function navigatePage(
       };
     }
 
+    targetLoaderId = nav.loaderId;
+    targetFrameId = nav.frameId ?? (targetLoaderId ? frameIdByLoader.get(targetLoaderId) : undefined);
     navigated = true;
-    // Same-document navigations (e.g. #hash changes) have no loaderId and fire no load event.
-    const deadline = nav.loaderId ? Date.now() + Math.min(waitMs, 10_000) : 0;
-    while (!loaded && Date.now() < deadline) {
-      await sleep(100);
+
+    if (targetLoaderId) {
+      const navSeq = frameNavSeq.get(targetLoaderId);
+      const stopSeq = targetFrameId ? frameStopSeq.get(targetFrameId) : undefined;
+      if (
+        navSeq !== undefined &&
+        lastTopLoaderId === targetLoaderId &&
+        (lastLoadSeq > navSeq || (stopSeq !== undefined && stopSeq > navSeq))
+      ) {
+        loaded = true;
+      }
+
+      const deadline = Date.now() + Math.min(waitMs, 10_000);
+      while (!loaded && Date.now() < deadline) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const stepMs = lastLoadSeq > 0 ? Math.min(20, remaining) : Math.min(100, remaining);
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            if (wakeLoad === done) wakeLoad = null;
+            resolve();
+          }, stepMs);
+          const done = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          wakeLoad = done;
+        });
+        if (loaded) break;
+
+        // Verify current top-level document identity via Page.getFrameTree (loaderId + frameId)
+        // so stale load events / old-document readyState can never finish a new navigation,
+        // while fast commits or HTTP redirects still complete without relying on URL equality.
+        let isCurrentTargetDoc =
+          frameNavSeq.has(targetLoaderId) && lastTopLoaderId === targetLoaderId;
+        if (!isCurrentTargetDoc) {
+          const tree = await cdp
+            .send<{ frameTree?: { frame?: { id?: string; loaderId?: string } } }>(
+              "Page.getFrameTree",
+              {},
+              sessionId,
+              2000,
+            )
+            .catch(() => null);
+          const topFrame = tree?.frameTree?.frame;
+          if (topFrame && typeof topFrame.loaderId === "string") {
+            const frameMatches = !targetFrameId || !topFrame.id || topFrame.id === targetFrameId;
+            if (frameMatches && topFrame.loaderId === targetLoaderId) {
+              isCurrentTargetDoc = true;
+            }
+          }
+        }
+
+        if (isCurrentTargetDoc) {
+          const state = await cdp
+            .send<{ result?: { value?: { readyState?: string } } }>(
+              "Runtime.evaluate",
+              {
+                expression: `({ readyState: document.readyState })`,
+                returnByValue: true,
+              },
+              sessionId,
+              2000,
+            )
+            .catch(() => null);
+          if (state?.result?.value?.readyState === "complete") {
+            loaded = true;
+            break;
+          }
+        }
+      }
+      if (!loaded) {
+        const meta = await getPageMeta(cdp, sessionId);
+        return {
+          outcome: "refused",
+          tabId,
+          ...meta,
+          code: "NAVIGATION_TIMEOUT",
+          detail: `Navigation to '${normalizedUrl}' did not finish loading within ${Math.min(waitMs, 10_000)}ms`,
+        };
+      }
+      await sleep(150);
     }
-    await sleep(150);
 
     const meta = await getPageMeta(cdp, sessionId);
     return { outcome: "delivered", tabId, ...meta };
@@ -347,7 +523,7 @@ export async function fillNode(
   }
 
   const clear = opts.clear !== false;
-  const prep = await cdp.send<{ result?: { value?: { ok: boolean; reason?: string } } }>(
+  const prep = await cdp.send<{ result?: { value?: { ok: boolean; reason?: string; beforeValue?: string } } }>(
     "Runtime.callFunctionOn",
     {
       objectId,
@@ -357,22 +533,34 @@ export async function fillNode(
         const el = this;
         if (!el || !el.isConnected) return { ok: false, reason: 'DETACHED' };
         if (el.disabled) return { ok: false, reason: 'DISABLED' };
-        if (!el.isContentEditable && !('value' in el)) return { ok: false, reason: 'NOT_FILLABLE' };
+        if (el.readOnly) return { ok: false, reason: 'READONLY' };
+        const nonTextTypes = ['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden', 'range', 'color'];
+        const fillable =
+          el.isContentEditable ||
+          el instanceof HTMLTextAreaElement ||
+          (el instanceof HTMLInputElement && !nonTextTypes.includes((el.type || 'text').toLowerCase()));
+        if (!fillable) return { ok: false, reason: 'NOT_FILLABLE' };
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         el.focus();
+        let beforeValue = '';
         if (shouldClear) {
           if (el.isContentEditable) {
             document.execCommand('selectAll', false);
             document.execCommand('delete', false);
-          } else if ('value' in el) {
-            const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          } else {
+            const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
             const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
             if (setter) setter.call(el, '');
             else el.value = '';
             el.dispatchEvent(new Event('input', { bubbles: true }));
           }
+        } else if (!el.isContentEditable) {
+          beforeValue = String(el.value ?? '');
+          try {
+            el.setSelectionRange(el.value.length, el.value.length);
+          } catch {}
         }
-        return { ok: true };
+        return { ok: true, beforeValue };
       }`,
     },
     sessionId,
@@ -390,60 +578,64 @@ export async function fillNode(
     };
   }
 
+  const beforeValue = typeof prep.result.value.beforeValue === "string" ? prep.result.value.beforeValue : "";
+
   // CDP Input.insertText supports full Unicode/Chinese cleanly and emits native input events.
   // If the Wayland surface is unmapped and insertText didn't commit to a standard input/textarea,
   // fall back to native value setter + InputEvent so React/Vue/vanilla forms still receive the text.
+  // Run the same readback verification for both non-empty and empty text before allowing submit.
   if (text.length > 0) {
     await cdp.send("Input.insertText", { text }, sessionId);
-    const verify = await cdp.send<{ result?: { value?: { ok: boolean; value?: string } } }>(
+  }
+  const verify = await cdp
+    .send<{ result?: { value?: { ok: boolean; value?: string } } }>(
       "Runtime.callFunctionOn",
       {
         objectId,
         returnByValue: true,
-        arguments: [{ value: text }, { value: clear }],
-        functionDeclaration: `function(val, wasCleared) {
+        arguments: [{ value: text }, { value: clear }, { value: beforeValue }],
+        functionDeclaration: `function(val, wasCleared, prevVal) {
           const el = this;
-          if (!el.isContentEditable && 'value' in el) {
-            const matches = wasCleared ? el.value === val : el.value.endsWith(val);
-            if (!matches) {
-              const nextVal = wasCleared ? val : (el.value + val);
-              const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          if (!el.isContentEditable && (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement)) {
+            const norm = (s) => String(s ?? '').replace(/\\r\\n/g, '\\n');
+            const normVal = norm(val);
+            const expectedVal = wasCleared ? normVal : (norm(prevVal) + normVal);
+            const actualNorm = norm(el.value);
+            if (actualNorm !== expectedVal) {
+              const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
               const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-              if (setter) setter.call(el, nextVal);
-              else el.value = nextVal;
-              el.dispatchEvent(new InputEvent('input', { bubbles: true, data: val, inputType: 'insertText' }));
+              if (setter) setter.call(el, expectedVal);
+              else el.value = expectedVal;
+              el.dispatchEvent(new InputEvent('input', { bubbles: true, data: val, inputType: val.length > 0 ? 'insertText' : 'deleteContentBackward' }));
             }
             el.dispatchEvent(new Event('change', { bubbles: true }));
             const actual = String(el.value ?? '');
-            return { ok: actual.length > 0, value: actual };
+            const finalNorm = norm(actual);
+            return { ok: finalNorm === expectedVal, value: actual };
           }
           el.dispatchEvent(new Event('change', { bubbles: true }));
+          if (el.isContentEditable && wasCleared && val.length === 0) {
+            const currentText = String(el.textContent ?? el.innerText ?? '').replace(/\\u200B/g, '');
+            return { ok: currentText.length === 0, value: currentText };
+          }
           return { ok: true };
         }`,
       },
       sessionId,
       3000,
-    ).catch(() => null);
-    if (verify?.result?.value && !verify.result.value.ok) {
-      const meta = await getPageMeta(cdp, sessionId);
-      return {
-        outcome: "refused",
-        tabId,
-        ...meta,
-        code: "VALUE_MISMATCH",
-        detail: `Input did not accept value (current value: ${JSON.stringify(verify.result.value.value ?? "")})`,
-      };
-    }
-  } else {
-    await cdp.send(
-      "Runtime.callFunctionOn",
-      {
-        objectId,
-        functionDeclaration: `function() { this.dispatchEvent(new Event('change', { bubbles: true })); }`,
-      },
-      sessionId,
-      3000,
-    ).catch(() => {});
+    )
+    .catch(() => null);
+  if (!verify?.result?.value || !verify.result.value.ok) {
+    const meta = await getPageMeta(cdp, sessionId);
+    return {
+      outcome: "refused",
+      tabId,
+      ...meta,
+      code: "VALUE_MISMATCH",
+      detail: verify?.result?.value
+        ? `Input did not accept value (current value: ${JSON.stringify(verify.result.value.value ?? "")})`
+        : "Could not verify input value after fill",
+    };
   }
 
   if (opts.submit) {
@@ -504,23 +696,27 @@ export async function pressKey(
   opts: { targetId?: string } = {},
 ): Promise<ActionResult> {
   await ensureTargetActive(cdp, opts.targetId);
-  const parts = chord.split("+").map((p) => p.trim()).filter(Boolean);
-  let modifiers = 0;
-  let mainKey = parts[parts.length - 1] || chord;
+  const { modifiers, mainKey } = parseKeyChord(chord);
 
-  for (const mod of parts.slice(0, -1)) {
-    const lower = mod.toLowerCase();
-    if (lower === "alt") modifiers |= 1;
-    else if (lower === "ctrl" || lower === "control") modifiers |= 2;
-    else if (lower === "meta" || lower === "cmd" || lower === "super") modifiers |= 4;
-    else if (lower === "shift") modifiers |= 8;
-  }
-
-  const mapped = KEY_MAP[mainKey];
-  const key = mapped?.key ?? mainKey;
-  const code = mapped?.code ?? (mainKey.length === 1 ? `Key${mainKey.toUpperCase()}` : mainKey);
+  const mapped = KEY_LOOKUP[mainKey.toLowerCase()];
+  const shiftOnly = modifiers === 8;
+  const noCtrlAltMeta = (modifiers & 7) === 0;
+  const isSingleAsciiLetter = /^[a-z]$/i.test(mainKey);
+  const key = mapped?.key ?? (shiftOnly && isSingleAsciiLetter ? mainKey.toUpperCase() : mainKey);
+  const code =
+    mapped?.code ??
+    (isSingleAsciiLetter
+      ? `Key${mainKey.toUpperCase()}`
+      : /^[0-9]$/.test(mainKey)
+        ? `Digit${mainKey}`
+        : mainKey);
   const vk = mapped?.windowsVirtualKeyCode ?? (mainKey.length === 1 ? mainKey.toUpperCase().charCodeAt(0) : 0);
-  const text = modifiers === 0 ? (mapped?.text ?? (mainKey.length === 1 ? mainKey : undefined)) : undefined;
+  const text = noCtrlAltMeta
+    ? (mapped?.text ?? (mainKey.length === 1 ? (shiftOnly && isSingleAsciiLetter ? mainKey.toUpperCase() : mainKey) : undefined))
+    : undefined;
+  const unmodifiedText = text
+    ? (shiftOnly && isSingleAsciiLetter ? mainKey.toLowerCase() : text)
+    : undefined;
 
   await cdp.send(
     "Input.dispatchKeyEvent",
@@ -531,7 +727,7 @@ export async function pressKey(
       code,
       windowsVirtualKeyCode: vk,
       nativeVirtualKeyCode: vk,
-      ...(text ? { text, unmodifiedText: text } : {}),
+      ...(text ? { text, unmodifiedText } : {}),
     },
     sessionId,
   );
@@ -646,53 +842,79 @@ export async function waitForCondition(
     urlContains?: string;
     selector?: string;
     timeoutMs?: number;
+    signal?: AbortSignal;
+    runCheck?: <T>(fn: () => Promise<T>) => Promise<T>;
   },
 ): Promise<ActionResult> {
-  const timeoutMs = Math.min(opts.timeoutMs ?? 15_000, 60_000);
-  if (opts.timeMs && !opts.text && !opts.urlContains && !opts.selector) {
+  const runCheck = opts.runCheck ?? (<T>(fn: () => Promise<T>) => fn());
+  const rawTimeout = typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 15_000;
+  const timeoutMs = Math.max(100, Math.min(rawTimeout, 60_000));
+  if (
+    typeof opts.timeMs === "number" &&
+    Number.isFinite(opts.timeMs) &&
+    opts.timeMs > 0 &&
+    !opts.text &&
+    !opts.urlContains &&
+    !opts.selector
+  ) {
     await sleep(Math.min(opts.timeMs, 30_000));
-    const meta = await getPageMeta(cdp, sessionId);
+    if (opts.signal?.aborted) {
+      throw new DeskError("CANCELLED", "Wait aborted");
+    }
+    const meta = await runCheck(() => getPageMeta(cdp, sessionId));
     return { outcome: "delivered", tabId, ...meta };
   }
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const check = await cdp.send<{ result?: { value?: boolean }; exceptionDetails?: { exception?: { description?: string }; text?: string } }>(
-      "Runtime.evaluate",
-      {
-        expression: `(() => {
-          const textNeed = ${JSON.stringify(opts.text ?? null)};
-          const urlNeed = ${JSON.stringify(opts.urlContains ?? null)};
-          const selNeed = ${JSON.stringify(opts.selector ?? null)};
-          if (urlNeed && !location.href.includes(urlNeed)) return false;
-          if (selNeed && !document.querySelector(selNeed)) return false;
-          if (textNeed && !(document.body?.innerText || '').includes(textNeed)) return false;
-          return true;
-        })()`,
-        returnByValue: true,
-      },
-      sessionId,
-      5000,
-    );
-    if (check.exceptionDetails) {
-      // e.g. an invalid CSS selector: fail now instead of polling until the timeout.
-      const meta = await getPageMeta(cdp, sessionId);
-      return {
-        outcome: "refused",
-        tabId,
-        ...meta,
-        code: "WAIT_CONDITION_ERROR",
-        detail: check.exceptionDetails.exception?.description || check.exceptionDetails.text || "Condition threw",
-      };
+    if (opts.signal?.aborted) {
+      throw new DeskError("CANCELLED", "Wait aborted");
     }
-    if (check.result?.value === true) {
-      const meta = await getPageMeta(cdp, sessionId);
-      return { outcome: "delivered", tabId, ...meta };
-    }
-    await sleep(200);
+    const step = await runCheck(async (): Promise<ActionResult | null> => {
+      const check = await cdp.send<{
+        result?: { value?: boolean };
+        exceptionDetails?: { exception?: { description?: string }; text?: string };
+      }>(
+        "Runtime.evaluate",
+        {
+          expression: `(() => {
+            const textNeed = ${JSON.stringify(opts.text ?? null)};
+            const urlNeed = ${JSON.stringify(opts.urlContains ?? null)};
+            const selNeed = ${JSON.stringify(opts.selector ?? null)};
+            if (urlNeed && !location.href.includes(urlNeed)) return false;
+            if (selNeed && !document.querySelector(selNeed)) return false;
+            if (textNeed && !(document.body?.innerText || '').includes(textNeed)) return false;
+            return true;
+          })()`,
+          returnByValue: true,
+        },
+        sessionId,
+        5000,
+      );
+      if (check.exceptionDetails) {
+        // e.g. an invalid CSS selector: fail now instead of polling until the timeout.
+        const meta = await getPageMeta(cdp, sessionId);
+        return {
+          outcome: "refused",
+          tabId,
+          ...meta,
+          code: "WAIT_CONDITION_ERROR",
+          detail: check.exceptionDetails.exception?.description || check.exceptionDetails.text || "Condition threw",
+        };
+      }
+      if (check.result?.value === true) {
+        const meta = await getPageMeta(cdp, sessionId);
+        return { outcome: "delivered", tabId, ...meta };
+      }
+      return null;
+    });
+    if (step) return step;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(200, remaining));
   }
 
-  const meta = await getPageMeta(cdp, sessionId);
+  const meta = await runCheck(() => getPageMeta(cdp, sessionId));
   return {
     outcome: "refused",
     tabId,
@@ -755,7 +977,11 @@ export async function captureScreenshot(
     throw err;
   }
 
-  if (!opts.outPath) pruneOldShots(shotsDir);
+  if (opts.outPath) {
+    ensureDir(dirname(opts.outPath), 0o755);
+  } else {
+    pruneOldShots(shotsDir);
+  }
   const filePath =
     opts.outPath ||
     join(shotsDir, `${Date.now()}-${sanitizeFilename(tabId)}.png`);

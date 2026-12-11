@@ -16,7 +16,12 @@ import { UNOWNED_SPACE } from "../src/daemon/spaces.ts";
 import { loadConfig } from "../src/shared/config.ts";
 import { DeskError } from "../src/shared/errors.ts";
 import { sleep } from "../src/shared/util.ts";
-import { luaQuote, type DesktopExec, type ExecResult } from "../src/hyprland/exec.ts";
+import {
+  defaultDesktopExec,
+  luaQuote,
+  type DesktopExec,
+  type ExecResult,
+} from "../src/hyprland/exec.ts";
 import {
   BROWSER_WINDOW_SPACE,
   encodeSpaceHex,
@@ -27,6 +32,7 @@ import {
   buildDesktopReadText,
   buildDesktopSnapshot,
   normalizeUiRef,
+  VIRTUALIZED_ITEM_ROLES,
   type AtspiHelperRequest,
   type RawAtspiNode,
 } from "../src/hyprland/atspi.ts";
@@ -1106,6 +1112,7 @@ function mkRawNode(
     path: partial.path,
     role: partial.role,
     name: partial.name ?? "",
+    ...(partial.identityName !== undefined ? { identityName: partial.identityName } : {}),
     description: partial.description ?? "",
     states: partial.states ?? ["sensitive", "showing", "visible"],
     interfaces: partial.interfaces ?? ["Accessible", "Component"],
@@ -1298,11 +1305,19 @@ describe("Phase 2b AT-SPI normalizer, read builder, and @uN ref validation", () 
     assert.equal(capped.truncated, true);
     assert.ok(!capped.text.includes("系统设置"));
 
-    // Exact maxNodes === interactive control count (6) must NOT report truncated: true and must preserve trailing dialog text
-    const exactCap = buildDesktopSnapshot([root], { interactiveOnly: false, maxNodes: 6 });
-    assert.equal(exactCap.refs.length, 6);
-    assert.equal(exactCap.truncated, false);
-    assert.ok(exactCap.text.includes("确认保存配置？"));
+    // Exact interactive cap (6) preserves trailing structural dialog text without truncation
+    const cappedAtSix = buildDesktopSnapshot([root], { interactiveOnly: false, maxNodes: 6 });
+    assert.equal(cappedAtSix.refs.length, 6);
+    assert.equal(cappedAtSix.truncated, false);
+    assert.ok(cappedAtSix.text.includes("确认保存配置？"));
+
+    // Interactive-only exact cap (6) does not report truncated when no 7th interactive control exists
+    const exactInteractiveCap = buildDesktopSnapshot([root], {
+      interactiveOnly: true,
+      maxNodes: 6,
+    });
+    assert.equal(exactInteractiveCap.refs.length, 6);
+    assert.equal(exactInteractiveCap.truncated, false);
 
     // Open combo box with GtkPopover (panel -> scroll pane -> list -> list item) + editable entry preserves option & entry @uN refs
     const expandedComboRoot = mkRawNode({
@@ -2512,6 +2527,382 @@ describe("DeskCore Phase 2b AT-SPI refs, permissions, pause rules, actions, and 
     } finally {
       await cleanup();
     }
+  });
+
+  it("stops emitting trailing labels past maxNodes, guards non-finite maxNodes/timeoutMs, rejects signal death in spawnStdin, shares atspi-rules.json, and handles Python D-Bus errors & wait_query pooling", async () => {
+    const repoRoot = join(fileURLToPath(import.meta.url), "..", "..");
+
+    // 1. defaultDesktopExec.spawnStdin rejects when child process is terminated by a signal
+    await assert.rejects(
+      defaultDesktopExec.spawnStdin(
+        process.execPath,
+        ["-e", 'process.kill(process.pid, "SIGTERM")'],
+        "",
+      ),
+      /terminated by signal SIGTERM/,
+    );
+
+    // 2. buildDesktopSnapshot caps interactive refs at maxNodes, bounds extreme label lists, and handles NaN
+    const trailingLabels = Array.from({ length: 600 }, (_, i) =>
+      mkRawNode({
+        path: `/lbl/${i}`,
+        role: "label",
+        name: `Trailing Label ${i}`,
+        text: `Trailing Label ${i}`,
+      }),
+    );
+    const labelHeavyRoot = mkRawNode({
+      path: "/root",
+      role: "frame",
+      name: "HeavyWindow",
+      children: [
+        mkRawNode({
+          path: "/b1",
+          role: "button",
+          name: "Btn 1",
+          interfaces: ["Accessible", "Action", "Component"],
+          actions: ["click"],
+        }),
+        mkRawNode({
+          path: "/b2",
+          role: "button",
+          name: "Btn 2",
+          interfaces: ["Accessible", "Action", "Component"],
+          actions: ["click"],
+        }),
+        mkRawNode({
+          path: "/b3",
+          role: "button",
+          name: "Btn 3",
+          interfaces: ["Accessible", "Action", "Component"],
+          actions: ["click"],
+        }),
+        ...trailingLabels,
+      ],
+    });
+
+    const capped2 = buildDesktopSnapshot([labelHeavyRoot], {
+      interactiveOnly: false,
+      maxNodes: 2,
+    });
+    assert.equal(capped2.refs.length, 2);
+    assert.equal(capped2.truncated, true);
+    // Extreme label list is bounded by line cap (500 lines), while small trailing labels remain visible
+    assert.equal(capped2.text.split("\n").length, 500);
+    assert.ok(!capped2.text.includes("Trailing Label 599"));
+
+    const nanCap = buildDesktopSnapshot([labelHeavyRoot], {
+      interactiveOnly: false,
+      maxNodes: Number.NaN,
+    });
+    assert.equal(nanCap.refs.length, 3);
+    assert.equal(nanCap.truncated, false);
+    assert.ok(nanCap.text.includes("Trailing Label 599"));
+
+    // Preserve Python canonical codepoint identityName verbatim (100 emoji = 200 UTF-16 units)
+    const hundredEmoji = "😃".repeat(100);
+    const identityRoot = mkRawNode({
+      path: "/root",
+      role: "frame",
+      name: "IdentityWin",
+      children: [
+        mkRawNode({
+          path: "/row/1",
+          role: "list item",
+          name: "",
+          identityName: "Canonical   Row",
+          states: ["selectable", "sensitive", "showing", "visible"],
+          children: [
+            mkRawNode({
+              path: "/row/1/lbl",
+              role: "label",
+              name: "Fallback Label",
+              text: "Fallback Label",
+            }),
+          ],
+        }),
+        mkRawNode({
+          path: "/row/2",
+          role: "list item",
+          name: hundredEmoji,
+          identityName: hundredEmoji,
+          states: ["selectable", "sensitive", "showing", "visible"],
+        }),
+      ],
+    });
+    const identitySnap = buildDesktopSnapshot([identityRoot]);
+    assert.equal(identitySnap.refs[0].name, "Canonical Row");
+    assert.equal(identitySnap.refTargets.get("@u2")?.name, hundredEmoji);
+
+    // 3. waitForWindow guards non-finite timeoutMs / timeMs (NaN falls back to default 15s, not instant timeout)
+    const { core, cleanup } = makeTestDeskCore();
+    try {
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 80);
+      await assert.rejects(
+        core.desktop.waitForWindow("alpha", {
+          appClass: "never-exists",
+          timeMs: Number.NaN,
+          timeoutMs: Number.NaN,
+          signal: ac.signal,
+        }),
+        (e: unknown) => e instanceof DeskError && e.code === "CANCELLED",
+      );
+    } finally {
+      await cleanup();
+    }
+
+    // 4. Shared atspi-rules.json consistency between TS and Python + serialize_subtree identityName
+    const rules = JSON.parse(
+      readFileSync(join(repoRoot, "src", "hyprland", "atspi-rules.json"), "utf8"),
+    ) as {
+      noiseActionPrefixes: string[];
+      noiseActionsExact: string[];
+      virtualizedItemRoles: string[];
+      nameSynthesisRoles: string[];
+    };
+    assert.deepEqual([...VIRTUALIZED_ITEM_ROLES].sort(), [...rules.virtualizedItemRoles].sort());
+
+    const noisyActions = [
+      ...rules.noiseActionPrefixes.map((p) => `${p}foo`),
+      ...rules.noiseActionsExact,
+      "click",
+    ];
+    const noiseSnap = buildDesktopSnapshot([
+      mkRawNode({
+        path: "/root",
+        role: "frame",
+        name: "NoiseCheck",
+        children: [
+          mkRawNode({
+            path: "/btn",
+            role: "button",
+            name: "CleanBtn",
+            interfaces: ["Accessible", "Action", "Component"],
+            actions: noisyActions,
+          }),
+        ],
+      }),
+    ]);
+    assert.deepEqual(noiseSnap.refs[0].actions, ["click"]);
+
+    // 5. Python unit tests: search_tree_match D-Bus error propagation, handle_wait_query single enumeration & sliceMs, shared rules
+    const pyCheck = execFileSync(
+      "python3",
+      [
+        "-c",
+        [
+          "import importlib.util, json, time",
+          'spec = importlib.util.spec_from_file_location("atspi_helper", "src/hyprland/atspi-helper.py")',
+          "mod = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(mod)",
+          "",
+          "class FakeState:",
+          "    def __init__(self, n): self.value_nick = n",
+          "class FakeStateSet:",
+          "    def __init__(self, sts): self._sts = [FakeState(s) for s in sts]",
+          "    def get_states(self): return self._sts",
+          "class FakeAppStruct:",
+          "    def __init__(self, bus=':1.77'): self.bus_name = bus",
+          "class FakeNode:",
+          "    def __init__(self, path, role='label', name='', states=None, ifcs=None, children=None,",
+          "                 err_states=False, none_states=False, err_name=False, err_role=False, err_text=False, err_ifcs=False, text=''):",
+          "        self.app = FakeAppStruct(); self.path = path; self._role = role; self._name = name",
+          "        self._states = list(states if states is not None else ['showing', 'visible', 'sensitive'])",
+          "        self._ifcs = list(ifcs if ifcs is not None else ['Accessible'])",
+          "        self._children = list(children or []); self._text = text",
+          "        self.err_states = err_states; self.none_states = none_states",
+          "        self.err_name = err_name; self.err_role = err_role; self.err_text = err_text; self.err_ifcs = err_ifcs",
+          "    def get_state_set(self):",
+          "        if self.err_states: raise RuntimeError('D-Bus state error')",
+          "        if self.none_states: return None",
+          "        return FakeStateSet(self._states)",
+          "    def get_role_name(self):",
+          "        if self.err_role: raise RuntimeError('D-Bus role error')",
+          "        return self._role",
+          "    def get_name(self):",
+          "        if self.err_name: raise RuntimeError('D-Bus name error')",
+          "        return self._name",
+          "    def get_description(self): return ''",
+          "    def get_interfaces(self):",
+          "        if self.err_ifcs: raise RuntimeError('D-Bus ifcs error')",
+          "        return self._ifcs",
+          "    def get_child_count(self): return len(self._children)",
+          "    def get_child_at_index(self, i): return self._children[i]",
+          "",
+          "def fake_char_count(a):",
+          "    if a.err_text: raise RuntimeError('D-Bus text count error')",
+          "    return len(a._text)",
+          "def fake_get_text(a, s, e):",
+          "    if a.err_text: raise RuntimeError('D-Bus text error')",
+          "    return a._text[s:e]",
+          "mod.Atspi.Text.get_character_count = fake_char_count",
+          "mod.Atspi.Text.get_text = fake_get_text",
+          "",
+          "# A. search_tree_match D-Bus error AND non-exception failure returns MUST set complete=False",
+          "r_err_states = FakeNode('/root', 'frame', 'W', children=[FakeNode('/c1', err_states=True)])",
+          "h1, c1 = mod.search_tree_match([r_err_states], '', 'missing')",
+          "r_none_states = FakeNode('/root', 'frame', 'W', children=[FakeNode('/c2', none_states=True)])",
+          "h2, c2 = mod.search_tree_match([r_none_states], '', 'missing')",
+          "r_err_name = FakeNode('/root', 'frame', 'W', children=[FakeNode('/c3', err_name=True)])",
+          "h3, c3 = mod.search_tree_match([r_err_name], '', 'missing')",
+          "r_err_role = FakeNode('/root', 'frame', 'W', children=[FakeNode('/c4', err_role=True)])",
+          "h4, c4 = mod.search_tree_match([r_err_role], 'dialog', '')",
+          "r_err_text = FakeNode('/root', 'frame', 'W', children=[FakeNode('/c5', ifcs=['Accessible', 'Text'], err_text=True)])",
+          "h5, c5 = mod.search_tree_match([r_err_text], '', 'missing')",
+          "r_err_ifcs = FakeNode('/root', 'frame', 'W', children=[FakeNode('/c6', err_ifcs=True)])",
+          "h6, c6 = mod.search_tree_match([r_err_ifcs], '', 'missing')",
+          "r_clean = FakeNode('/root', 'frame', 'W', children=[FakeNode('/c7', name='Other')])",
+          "h7, c7 = mod.search_tree_match([r_clean], '', 'missing')",
+          "r_defunct_root = FakeNode('/root', 'frame', 'W', states=['defunct'])",
+          "h8, c8 = mod.search_tree_match([r_defunct_root], '', 'missing')",
+          "r_neg_children = FakeNode('/root', 'frame', 'W')",
+          "r_neg_children.get_child_count = lambda: -1",
+          "h9, c9 = mod.search_tree_match([r_neg_children], '', 'missing')",
+          "r_none_child = FakeNode('/root', 'frame', 'W', children=[None])",
+          "h10, c10 = mod.search_tree_match([r_none_child], '', 'missing')",
+          "# Sibling nodes sharing busName with missing path must not collide in visited and must set complete=False",
+          "r_missing_path = FakeNode('/root', 'frame', 'W', children=[",
+          "    FakeNode('', 'label', 'First'),",
+          "    FakeNode('', 'label', 'TargetInSecond'),",
+          "])",
+          "h11, c11 = mod.search_tree_match([r_missing_path], '', 'missing')",
+          "h12, c12 = mod.search_tree_match([r_missing_path], '', 'targetinsecond')",
+          "",
+          "# B. serialize_subtree emits identityName for ALL virtualized list items (including empty, emoji, and 159+' b' round-trip)",
+          "emoji100 = '😃' * 100",
+          "space_at_160 = ('a' * 159) + ' b'",
+          "row_node = FakeNode('/root', 'frame', 'ListWin', children=[",
+          "    FakeNode('/row/1', 'list item', '', children=[FakeNode('/row/1/lbl', 'label', 'Synth Label')]),",
+          "    FakeNode('/row/2', 'list item', emoji100),",
+          "    FakeNode('/row/3', 'list item', space_at_160),",
+          "])",
+          "ser_tree, _, _ = mod.serialize_subtree(row_node)",
+          "ser_identity = ser_tree['children'][0].get('identityName')",
+          "ser_emoji_identity = ser_tree['children'][1].get('identityName')",
+          "ser_space160_identity = ser_tree['children'][2].get('identityName')",
+          "val_live, val_code, _ = mod.validate_live_node(",
+          "    {'primary': {'acc': row_node, 'busName': ':1.77'}, 'aux': []},",
+          "    {'busName': ':1.77', 'path': '/row/3', 'expectedRole': 'list item', 'expectedName': ser_space160_identity, 'checkName': True},",
+          ")",
+          "",
+          "# C. handle_wait_query calls enumerate_desktop_apps() only ONCE across multiple candidates & flags partial frame enumeration (including role read error) as incomplete",
+          "class FakeDesktopApp:",
+          "    def __init__(self, pid, frames, fail_idx=None):",
+          "        self.pid = pid; self._frames = frames; self._fail_idx = fail_idx; self.app = FakeAppStruct(':1.88')",
+          "    def get_name(self): return ''",
+          "    def get_toolkit_name(self): return 'GTK'",
+          "    def get_child_count(self): return len(self._frames)",
+          "    def get_child_at_index(self, i):",
+          "        if self._fail_idx is not None and i == self._fail_idx: raise RuntimeError('popup D-Bus error')",
+          "        return self._frames[i]",
+          "",
+          "enum_calls = 0",
+          "def fake_enum():",
+          "    global enum_calls",
+          "    enum_calls += 1",
+          "    f1 = FakeNode('/f1', 'frame', 'Win 1', children=[FakeNode('/f1/l', 'label', 'Busy')])",
+          "    f2 = FakeNode('/f2', 'frame', 'Win 2', children=[FakeNode('/f2/l', 'label', 'Idle')])",
+          "    f4_main = FakeNode('/f4', 'frame', 'Win 4', children=[FakeNode('/f4/l', 'label', 'Idle')])",
+          "    f4_popup = FakeNode('/f4p', 'popup menu', '', children=[FakeNode('/f4p/l', 'label', 'Ready')])",
+          "    f5_main = FakeNode('/f5', 'frame', 'Win 5', children=[FakeNode('/f5/l', 'label', 'Idle')])",
+          "    f5_popup_bad_role = FakeNode('/f5p', 'popup menu', '', err_role=True, children=[FakeNode('/f5p/l', 'label', 'Ready')])",
+          "    return [",
+          "        {'app': FakeDesktopApp(101, [f1]), 'pid': 101, 'busName': ':1.88', 'cgroup': ''},",
+          "        {'app': FakeDesktopApp(102, [f2]), 'pid': 102, 'busName': ':1.89', 'cgroup': ''},",
+          "        {'app': FakeDesktopApp(104, [f4_main, f4_popup], fail_idx=1), 'pid': 104, 'busName': ':1.90', 'cgroup': ''},",
+          "        {'app': FakeDesktopApp(105, [f5_main, f5_popup_bad_role]), 'pid': 105, 'busName': ':1.91', 'cgroup': ''},",
+          "    ]",
+          "mod.enumerate_desktop_apps = fake_enum",
+          "mod.get_a11y_is_enabled = lambda _bus: True",
+          "",
+          "res_multi = mod.handle_wait_query(None, {",
+          "    'candidates': [",
+          "        {'winId': 'w1', 'pid': 101, 'title': 'Win 1', 'size': [400, 300]},",
+          "        {'winId': 'w2', 'pid': 102, 'title': 'Win 2', 'size': [400, 300]},",
+          "        {'winId': 'w3', 'pid': 999, 'title': 'Missing', 'size': [400, 300]},",
+          "        {'winId': 'w4', 'pid': 104, 'title': 'Win 4', 'size': [400, 300]},",
+          "        {'winId': 'w5', 'pid': 105, 'title': 'Win 5', 'size': [400, 300]},",
+          "    ],",
+          "    'text': 'ready',",
+          "})",
+          "enum_after_multi = enum_calls",
+          "",
+          "print(json.dumps({",
+          "    'rules_prefixes': list(mod.NOISE_ACTION_PREFIXES),",
+          "    'rules_exact': sorted(mod.NOISE_ACTIONS_EXACT),",
+          "    'rules_virt': sorted(mod.VIRTUALIZED_ITEM_ROLES),",
+          "    'rules_synth': sorted(mod.NAME_SYNTHESIS_ROLES),",
+          "    'err_states_complete': c1, 'none_states_complete': c2,",
+          "    'err_name_complete': c3, 'err_role_complete': c4,",
+          "    'err_text_complete': c5, 'err_ifcs_complete': c6,",
+          "    'clean_complete': c7, 'defunct_root_complete': c8,",
+          "    'neg_children_complete': c9, 'none_child_complete': c10,",
+          "    'missing_path_complete': c11, 'missing_path_hit_second': h12 is not None,",
+          "    'ser_identity': ser_identity,",
+          "    'ser_emoji_len': len(ser_emoji_identity or ''),",
+          "    'space160_valid': val_live is not None and val_code is None,",
+          "    'enum_after_multi': enum_after_multi,",
+          "    'multi_statuses': [r['status'] for r in res_multi['results']],",
+          "}))",
+        ].join("\n"),
+      ],
+      { cwd: repoRoot, encoding: "utf8" },
+    );
+
+    const parsed = JSON.parse(pyCheck.trim()) as {
+      rules_prefixes: string[];
+      rules_exact: string[];
+      rules_virt: string[];
+      rules_synth: string[];
+      err_states_complete: boolean;
+      none_states_complete: boolean;
+      err_name_complete: boolean;
+      err_role_complete: boolean;
+      err_text_complete: boolean;
+      err_ifcs_complete: boolean;
+      clean_complete: boolean;
+      defunct_root_complete: boolean;
+      neg_children_complete: boolean;
+      none_child_complete: boolean;
+      missing_path_complete: boolean;
+      missing_path_hit_second: boolean;
+      ser_identity: string;
+      ser_emoji_len: number;
+      space160_valid: boolean;
+      enum_after_multi: number;
+      multi_statuses: string[];
+    };
+
+    assert.deepEqual(
+      parsed.rules_prefixes,
+      rules.noiseActionPrefixes.map((s) => s.toLowerCase()),
+    );
+    assert.deepEqual(
+      parsed.rules_exact,
+      rules.noiseActionsExact.map((s) => s.toLowerCase()).sort(),
+    );
+    assert.deepEqual(parsed.rules_virt, [...rules.virtualizedItemRoles].sort());
+    assert.deepEqual(parsed.rules_synth, [...rules.nameSynthesisRoles].sort());
+
+    assert.equal(parsed.err_states_complete, false);
+    assert.equal(parsed.none_states_complete, false);
+    assert.equal(parsed.err_name_complete, false);
+    assert.equal(parsed.err_role_complete, false);
+    assert.equal(parsed.err_text_complete, false);
+    assert.equal(parsed.err_ifcs_complete, false);
+    assert.equal(parsed.clean_complete, true);
+    assert.equal(parsed.defunct_root_complete, false);
+    assert.equal(parsed.neg_children_complete, false);
+    assert.equal(parsed.none_child_complete, false);
+    assert.equal(parsed.missing_path_complete, false);
+    assert.equal(parsed.missing_path_hit_second, true);
+    assert.equal(parsed.ser_identity, "Synth Label");
+    assert.equal(parsed.ser_emoji_len, 100);
+    assert.equal(parsed.space160_valid, true);
+
+    assert.equal(parsed.enum_after_multi, 1);
+    assert.deepEqual(parsed.multi_statuses, ["not_matched", "not_matched", "unavailable", "incomplete", "incomplete"]);
   });
 });
 

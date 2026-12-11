@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -18,6 +19,20 @@ import { pressWindowKey } from "./input.ts";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ATSPI_HELPER_PATH = join(__dirname, "atspi-helper.py");
 
+interface AtspiRulesConfig {
+  noiseActionPrefixes: string[];
+  noiseActionsExact: string[];
+  virtualizedItemRoles: string[];
+  nameSynthesisRoles: string[];
+}
+
+const ATSPI_RULES = JSON.parse(
+  readFileSync(join(__dirname, "atspi-rules.json"), "utf8"),
+) as AtspiRulesConfig;
+
+const NOISE_ACTION_PREFIXES = ATSPI_RULES.noiseActionPrefixes.map((s) => s.toLowerCase());
+const NOISE_ACTIONS_EXACT = new Set(ATSPI_RULES.noiseActionsExact.map((s) => s.toLowerCase()));
+
 export const MAX_DESKTOP_FILL_CHARS = 16_384;
 
 export interface RawAtspiValue {
@@ -31,6 +46,7 @@ export interface RawAtspiNode {
   path: string;
   role: string;
   name: string;
+  identityName?: string;
   description: string;
   states: string[];
   interfaces: string[];
@@ -322,13 +338,7 @@ const INTERACTIVE_ROLES = new Set([
   "option",
 ]);
 
-export const VIRTUALIZED_ITEM_ROLES = new Set([
-  "list item",
-  "tree item",
-  "table row",
-  "table cell",
-  "option",
-]);
+export const VIRTUALIZED_ITEM_ROLES = new Set(ATSPI_RULES.virtualizedItemRoles);
 
 const STRUCTURAL_KEEP_ROLES = new Set([
   "frame",
@@ -383,20 +393,7 @@ const OVERLAY_ROLES = new Set([
   "popup menu",
 ]);
 
-const NAME_SYNTHESIS_ROLES = new Set([
-  "list item",
-  "tree item",
-  "table row",
-  "page tab",
-  "button",
-  "push button",
-  "toggle button",
-  "menu button",
-  "menu item",
-  "check box",
-  "radio button",
-  "combo box",
-]);
+const NAME_SYNTHESIS_ROLES = new Set(ATSPI_RULES.nameSynthesisRoles);
 
 const TRIGGER_ACTION_SET = new Set([
   "click",
@@ -409,19 +406,23 @@ const TRIGGER_ACTION_SET = new Set([
   "expand or contract",
 ]);
 
-const NOISE_ACTION_RE =
-  /^(?:clipboard\.|selection\.|window\.|misc\.|link\.copy$|menu\.popup$|text\.clear$|listitem\.scroll-to$|default\.activate$|set focus$)/i;
-
 function cleanWs(raw: string | undefined): string {
   if (!raw) return "";
   return raw.replace(/\s+/g, " ").trim();
+}
+
+function isNoiseAction(action: string): boolean {
+  const low = action.trim().toLowerCase();
+  if (!low) return true;
+  if (NOISE_ACTIONS_EXACT.has(low)) return true;
+  return NOISE_ACTION_PREFIXES.some((prefix) => low.startsWith(prefix));
 }
 
 function filterSemanticActions(actions: string[], isEditableText: boolean): string[] {
   const out: string[] = [];
   for (const act of actions) {
     const clean = act.trim();
-    if (!clean || NOISE_ACTION_RE.test(clean)) continue;
+    if (!clean || isNoiseAction(clean)) continue;
     if (isEditableText && clean.toLowerCase() === "activate") continue;
     if (!out.includes(clean)) out.push(clean);
   }
@@ -498,12 +499,19 @@ export function buildDesktopSnapshot(
   } = {},
 ): BuiltDesktopSnapshot {
   const interactiveOnly = opts.interactiveOnly ?? false;
-  const maxNodes = Math.max(1, opts.maxNodes ?? 260);
+  const maxNodes =
+    typeof opts.maxNodes === "number" && Number.isFinite(opts.maxNodes)
+      ? Math.max(1, Math.floor(opts.maxNodes))
+      : 260;
+  // Cap total text lines separately so exact-limit interactive snapshots keep trailing structural
+  // labels/dialogs, while label-heavy windows with thousands of static nodes stay bounded.
+  const maxLines = Math.max(500, maxNodes * 4);
   const refs: DesktopSnapshotRef[] = [];
   const refTargets = new Map<string, AtspiRefTarget>();
   const lines: string[] = [];
   let localCounter = 1;
   let truncated = Boolean(opts.helperTruncated);
+  let lineCapReached = false;
   const visited = new Set<string>();
   const skipTriggerKeys = new Set<string>();
 
@@ -517,7 +525,7 @@ export function buildDesktopSnapshot(
     isRoot: boolean,
     ancestorInteractiveName?: string,
   ): void => {
-    if (!node) return;
+    if (!node || lineCapReached) return;
 
     const visitKey = `${node.busName}|${node.path}`;
     if (node.path && (visited.has(visitKey) || skipTriggerKeys.has(visitKey))) return;
@@ -539,7 +547,10 @@ export function buildDesktopSnapshot(
     const isTextRole = editable || role === "text" || role === "entry" || isPassword;
 
     if (!name && (NAME_SYNTHESIS_ROLES.has(role) || VIRTUALIZED_ITEM_ROLES.has(role))) {
-      name = collectDescendantLabelText(node);
+      name =
+        typeof node.identityName === "string"
+          ? cleanWs(node.identityName)
+          : collectDescendantLabelText(node);
     }
 
     let semanticActions = filterSemanticActions(node.actions, isTextRole);
@@ -560,7 +571,12 @@ export function buildDesktopSnapshot(
         triggerPath = trig.path;
         skipTriggerKeys.add(`${trig.busName}|${trig.path}`);
         semanticActions = trig.actions;
-        if (!name) name = cleanWs(trig.node.name) || collectDescendantLabelText(trig.node);
+        if (!name) {
+          name =
+            cleanWs(trig.node.name) ||
+            cleanWs(trig.node.identityName) ||
+            collectDescendantLabelText(trig.node);
+        }
         for (const s of trig.states) {
           if (s === "expanded" || s === "expandable" || s === "checked" || s === "focused") {
             stSet.add(s);
@@ -619,6 +635,11 @@ export function buildDesktopSnapshot(
 
     let nextDepth = depth;
     if (shouldEmit) {
+      if (lines.length >= maxLines) {
+        truncated = true;
+        lineCapReached = true;
+        return;
+      }
       const enabled = stSet.has("sensitive");
       const focused = stSet.has("focused") || undefined;
       const selected = stSet.has("selected") || undefined;
@@ -655,8 +676,14 @@ export function buildDesktopSnapshot(
       if (isInteractive) {
         const displayName = (name || labelText).slice(0, 160);
         const checkName = VIRTUALIZED_ITEM_ROLES.has(role);
+        // Preserve Python's canonical codepoint-based identityName verbatim (not UTF-16 sliced)
+        // so emoji/surrogate-pair item names match compute_identity_name() on click/fill.
+        const identityName =
+          checkName && typeof node.identityName === "string"
+            ? node.identityName
+            : Array.from(name || labelText).slice(0, 160).join("");
         const nodeKey = checkName
-          ? `${node.busName}|${node.path}|${displayName}`
+          ? `${node.busName}|${node.path}|${identityName}`
           : `${node.busName}|${node.path}`;
         ref = alloc(nodeKey);
         const refItem: DesktopSnapshotRef = {
@@ -684,7 +711,7 @@ export function buildDesktopSnapshot(
           path: node.path,
           ...(triggerPath ? { triggerPath } : {}),
           role,
-          name: displayName,
+          name: checkName ? identityName : displayName,
           checkName,
         });
       }
@@ -719,11 +746,13 @@ export function buildDesktopSnapshot(
     const nextAncestorName = isInteractive ? name || ancestorInteractiveName : ancestorInteractiveName;
 
     for (const ch of node.children) {
+      if (lineCapReached) break;
       walk(ch, nextDepth, false, nextAncestorName);
     }
   };
 
   for (const root of roots) {
+    if (lineCapReached) break;
     walk(root, 0, true);
   }
 
@@ -841,7 +870,7 @@ export function buildDesktopReadText(
   }
 
   const combined = sections.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
-  const limit = Math.max(64, maxChars);
+  const limit = Number.isFinite(maxChars) ? Math.max(64, Math.floor(maxChars)) : 16_000;
   const truncated = combined.length > limit;
   return {
     text: truncated
@@ -945,7 +974,10 @@ export async function readDesktopWindowText(
   },
   runner: AtspiRunner = defaultAtspiRunner,
 ): Promise<DesktopReadResult> {
-  const requestedMax = Math.max(64, context.maxChars ?? 16_000);
+  const requestedMax =
+    typeof context.maxChars === "number" && Number.isFinite(context.maxChars)
+      ? Math.max(64, Math.floor(context.maxChars))
+      : 16_000;
   const raw = await runner(
     {
       op: "tree",

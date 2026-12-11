@@ -4,7 +4,7 @@ import { isAbsolute } from "node:path";
 import { normalizeSpaceName, sleep } from "../shared/util.ts";
 import { DeskError } from "../shared/errors.ts";
 import { BrowserLifecycle } from "./lifecycle.ts";
-import { SpaceManager, UNOWNED_SPACE } from "./spaces.ts";
+import { SpaceManager, UNOWNED_SPACE, type ManagedTab } from "./spaces.ts";
 import { SpaceQueue } from "./queue.ts";
 import type { CdpClient } from "../browser/cdp.ts";
 import { TelemetryStore } from "../browser/telemetry.ts";
@@ -72,6 +72,16 @@ async function waitForTargetsGone(cdp: CdpClient, targetIds: string[], timeoutMs
   }
 }
 
+export function optFiniteNumber(raw: unknown): number | undefined {
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : undefined;
+}
+
+interface InvokeContext {
+  mode: BrowserMode;
+  space: string;
+  signal?: AbortSignal;
+}
+
 function parseNumberPair(raw: unknown, label: string): [number, number] | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!Array.isArray(raw) || raw.length !== 2) {
@@ -111,7 +121,7 @@ export class DeskCore {
   readonly lifecycle: BrowserLifecycle;
   readonly spaces: SpaceManager;
   readonly desktop: DesktopWindowManager;
-  // Lock hierarchy (never acquire out of order): `${mode}:${space}` -> `desktop:${space}` -> `wayland:seat`.
+  // Lock hierarchy (never acquire out of order): `${mode}:${space}` -> `target:${targetId}` | `desktop:${space}` -> `wayland:seat`.
   readonly queue: SpaceQueue;
   // Serializes "pick/claim/create a tab for a Space" per mode so two Spaces can never end up owning
   // the same target (claim of an unowned blank tab racing with another Space's createTarget).
@@ -134,6 +144,7 @@ export class DeskCore {
       this.boundClients.add(cdp);
       this.spaces.bindCdpEvents(mode, cdp);
     });
+    this.lifecycle.onModeStopped((mode) => this.spaces.clearMode(mode));
 
     this.reaper = setInterval(() => void this.reapIdleSpaces(), SPACE_REAP_INTERVAL_MS);
     this.reaper.unref();
@@ -156,10 +167,39 @@ export class DeskCore {
     return space;
   }
 
+  private assertTabAccess(
+    tab: ManagedTab,
+    space: string,
+    opts: { forMutation?: boolean; allowForeign?: boolean },
+  ): void {
+    if (tab.space !== space && opts.allowForeign !== true) {
+      if (tab.space === UNOWNED_SPACE) {
+        if (opts.forMutation === true) {
+          throw new DeskError(
+            "FOREIGN_TAB_DENIED",
+            `Tab '${tab.tabId}' is a human tab. Claim it with tab.use(..., { claim: true }) or pass allowForeign=true.`,
+          );
+        }
+      } else {
+        throw new DeskError(
+          "TAB_OWNED_BY_OTHER_SPACE",
+          `Tab '${tab.tabId}' belongs to space '${tab.space}', not '${space}'. Pass allowForeign=true or specify space='${tab.space}'.`,
+        );
+      }
+    }
+  }
+
   private async ensureTab(
     mode: BrowserMode,
     space: string,
-    opts: { tabId?: string; createIfMissing?: boolean; newTab?: boolean; initialUrl?: string } = {},
+    opts: {
+      tabId?: string;
+      createIfMissing?: boolean;
+      newTab?: boolean;
+      initialUrl?: string;
+      forMutation?: boolean;
+      allowForeign?: boolean;
+    } = {},
   ) {
     const cdp = await this.lifecycle.ensureBrowser(mode);
     this.spaces.syncTargets(mode, await cdp.getPageTargets());
@@ -171,19 +211,13 @@ export class DeskCore {
       return this.spaces.registerTarget(mode, space, { targetId, url: initialUrl, title: "" });
     };
 
-    let tab;
+    let tab: ManagedTab | undefined;
     if (opts.newTab) {
       tab = await this.ownership.run(`own:${mode}`, createOwnedTab);
     } else if (opts.tabId) {
       tab = this.spaces.getTab(opts.tabId);
       if (!tab || tab.mode !== mode) {
         throw new DeskError("TAB_NOT_FOUND", `Tab '${opts.tabId}' not found in mode '${mode}'`);
-      }
-      if (tab.space !== space && tab.space !== UNOWNED_SPACE) {
-        throw new DeskError(
-          "TAB_OWNED_BY_OTHER_SPACE",
-          `Tab '${opts.tabId}' belongs to space '${tab.space}', not '${space}'`,
-        );
       }
     } else {
       tab = this.spaces.getActiveTab(mode, space);
@@ -207,8 +241,95 @@ export class DeskCore {
       }
     }
 
+    // Check authorization before attachTarget and again after attachTarget (owner may change while awaiting attach).
+    this.assertTabAccess(tab, space, opts);
     const sessionId = await cdp.attachTarget(tab.targetId);
-    return { cdp, tab, sessionId };
+    const latest = this.spaces.getTab(tab.tabId);
+    if (!latest || latest.mode !== mode) {
+      throw new DeskError("TAB_NOT_FOUND", `Tab '${tab.tabId}' closed during attach`);
+    }
+    this.assertTabAccess(latest, space, opts);
+    return { cdp, tab: latest, sessionId };
+  }
+
+  /**
+   * Run a read-only browser operation serialized against target-level ownership changes (like claim),
+   * re-verifying ownership inside `target:${tab.targetId}` before executing and delivering results.
+   */
+  private async runBrowserRead<T>(
+    ctx: InvokeContext,
+    opts: { tabId?: string; allowForeign?: boolean },
+    fn: (target: { cdp: CdpClient; tab: ManagedTab; sessionId: string }) => Promise<T>,
+  ): Promise<T> {
+    return await this.queue.run(
+      `${ctx.mode}:${ctx.space}`,
+      async () => {
+        const target = await this.ensureTab(ctx.mode, ctx.space, {
+          ...opts,
+          createIfMissing: false,
+          forMutation: false,
+        });
+        return await this.queue.run(
+          `target:${target.tab.targetId}`,
+          async () => {
+            const latest = this.spaces.getTab(target.tab.tabId);
+            if (!latest || latest.mode !== ctx.mode) {
+              throw new DeskError("TAB_NOT_FOUND", `Tab '${target.tab.tabId}' not found in mode '${ctx.mode}'`);
+            }
+            this.assertTabAccess(latest, ctx.space, {
+              forMutation: false,
+              allowForeign: opts.allowForeign,
+            });
+            return await fn({ ...target, tab: latest });
+          },
+          { respectPause: false, signal: ctx.signal },
+        );
+      },
+      { respectPause: false, signal: ctx.signal },
+    );
+  }
+
+  /**
+   * Run a mutating browser operation under `${mode}:${space}` and then serialize on
+   * `target:${tab.targetId}` (preserving lock order) so two Spaces (e.g. via allowForeign)
+   * can never interleave CDP commands on the same tab.
+   */
+  private async runBrowserMutation<T>(
+    ctx: InvokeContext,
+    opts: {
+      tabId?: string;
+      createIfMissing?: boolean;
+      newTab?: boolean;
+      initialUrl?: string;
+      allowForeign?: boolean;
+    },
+    fn: (target: { cdp: CdpClient; tab: ManagedTab; sessionId: string }) => Promise<T>,
+  ): Promise<T> {
+    return await this.queue.run(
+      `${ctx.mode}:${ctx.space}`,
+      async () => {
+        const target = await this.ensureTab(ctx.mode, ctx.space, {
+          ...opts,
+          forMutation: true,
+        });
+        return await this.queue.run(
+          `target:${target.tab.targetId}`,
+          async () => {
+            const latest = this.spaces.getTab(target.tab.tabId);
+            if (!latest || latest.mode !== ctx.mode) {
+              throw new DeskError("TAB_NOT_FOUND", `Tab '${target.tab.tabId}' not found in mode '${ctx.mode}'`);
+            }
+            this.assertTabAccess(latest, ctx.space, {
+              forMutation: true,
+              allowForeign: opts.allowForeign,
+            });
+            return await fn({ ...target, tab: latest });
+          },
+          { respectPause: true, signal: ctx.signal },
+        );
+      },
+      { respectPause: true, signal: ctx.signal },
+    );
   }
 
   /**
@@ -255,13 +376,16 @@ export class DeskCore {
         const tabs = this.spaces.getSpaceTabs(mode, space);
         let closed = 0;
         if (cdp && tabs.length > 0) {
-          await this.closeTargetsKeepingWorkspaceAlive(
-            mode,
-            cdp,
-            tabs.map((t) => t.targetId),
-            true,
-          );
-          closed = tabs.length;
+          for (const t of tabs) {
+            await this.queue.run(
+              `target:${t.targetId}`,
+              async () => {
+                await this.closeTargetsKeepingWorkspaceAlive(mode, cdp, [t.targetId], true);
+              },
+              { respectPause: true, signal },
+            );
+            closed += 1;
+          }
         }
         this.spaces.deleteSpaceRecord(mode, space);
         return closed;
@@ -365,22 +489,36 @@ export class DeskCore {
     params: Record<string, unknown> = {},
     ctx: { signal?: AbortSignal } = {},
   ): Promise<unknown> {
-    const mode = this.parseMode(params.mode);
-    const space = this.parseSpace(params.space);
-    const queueKey = `${mode}:${space}`;
-    const desktopQueueKey = `desktop:${space}`;
-    const run = <T>(fn: () => Promise<T>, opts: { respectPause?: boolean } = {}) =>
-      this.queue.run(queueKey, fn, { ...opts, signal: ctx.signal });
-    const runDesktop = <T>(fn: () => Promise<T>, opts: { respectPause?: boolean } = {}) =>
-      this.queue.run(desktopQueueKey, fn, { ...opts, signal: ctx.signal });
-    const runSeat = <T>(fn: () => Promise<T>, opts: { respectPause?: boolean } = {}) =>
-      this.queue.run(SEAT_QUEUE_KEY, fn, { ...opts, signal: ctx.signal });
+    const invokeCtx: InvokeContext = {
+      mode: this.parseMode(params.mode),
+      space: this.parseSpace(params.space),
+      signal: ctx.signal,
+    };
+
+    if (method.startsWith("tab.") || method.startsWith("page.")) {
+      return await this.invokeBrowser(method, params, invokeCtx);
+    }
+    if (method.startsWith("desktop.")) {
+      return await this.invokeDesktop(method, params, invokeCtx);
+    }
+    return await this.invokeSystem(method, params, invokeCtx);
+  }
+
+  private async invokeSystem(
+    method: string,
+    params: Record<string, unknown>,
+    ctx: InvokeContext,
+  ): Promise<unknown> {
+    const { mode, space } = ctx;
 
     switch (method) {
       case "status": {
         for (const m of ["workspace", "ephemeral"] as const) {
-          const cdp = await this.lifecycle.connectIfRunning(m).catch(() => null);
-          if (cdp) this.spaces.syncTargets(m, await cdp.getPageTargets().catch(() => []));
+          const cdp = await this.lifecycle.connectIfRunning(m, false).catch(() => null);
+          if (cdp) {
+            const targets = await cdp.getPageTargets().catch(() => null);
+            if (targets !== null) this.spaces.syncTargets(m, targets);
+          }
         }
         await this.desktop.syncWindows().catch(() => {});
         const hypr = await getAgentWindowState(
@@ -430,8 +568,11 @@ export class DeskCore {
 
       case "space.list": {
         for (const m of ["workspace", "ephemeral"] as const) {
-          const cdp = await this.lifecycle.connectIfRunning(m).catch(() => null);
-          if (cdp) this.spaces.syncTargets(m, await cdp.getPageTargets().catch(() => []));
+          const cdp = await this.lifecycle.connectIfRunning(m, false).catch(() => null);
+          if (cdp) {
+            const targets = await cdp.getPageTargets().catch(() => null);
+            if (targets !== null) this.spaces.syncTargets(m, targets);
+          }
         }
         await this.desktop.syncWindows().catch(() => {});
         return {
@@ -451,10 +592,106 @@ export class DeskCore {
         return { space, mode, closedTabs, closedWindows };
       }
 
+      case "script.run": {
+        if (params.tabId !== undefined || params.winId !== undefined) {
+          throw new DeskError(
+            "INVALID_PARAMS",
+            "'script.run' does not accept top-level 'tabId' or 'winId'; pass { tabId } or { winId } to page.* / desktop.* calls inside the script",
+          );
+        }
+        const code = String(params.code || "");
+        if (!code.trim()) throw new DeskError("INVALID_PARAMS", "Missing 'code'");
+        // Aborted when the script ends (done, error, or timeout) so its queued calls never run late.
+        const scriptLife = new AbortController();
+        const call = (m: string, p: Record<string, unknown> = {}) =>
+          this.invoke(m, { mode, space, ...p }, { signal: scriptLife.signal });
+        const api: ScriptDeskApi = {
+          open: (url, opts) => call("page.open", { url, ...opts }),
+          snapshot: (opts) => call("page.snapshot", { ...opts }),
+          read: (opts) => call("page.read", { ...opts }),
+          click: (ref, opts) => call("page.click", { ref, ...opts }),
+          fill: (ref, text, opts) => call("page.fill", { ref, text, ...opts }),
+          select: (ref, value, opts) => call("page.select", { ref, value, ...opts }),
+          hover: (ref, opts) => call("page.hover", { ref, ...opts }),
+          press: (key, opts) => call("page.press", { key, ...opts }),
+          type: (text, opts) => call("page.type", { text, ...opts }),
+          scroll: (opts) => call("page.scroll", { ...opts }),
+          eval: (expression, opts) => call("page.eval", { expression, ...opts }),
+          wait: (opts) => call("page.wait", { ...opts }),
+          screenshot: (opts) => call("page.screenshot", { ...opts }),
+          tabs: (opts) => call("tab.list", { ...opts }),
+          newTab: (url) => call("tab.new", { url }),
+          useTab: (tabId, opts) => call("tab.use", { tabId, ...opts }),
+          closeTab: (tabId) => call("tab.close", { tabId }),
+          console: (opts) => call("page.console", { ...opts }),
+          viewport: (width, height, opts) => call("page.viewport", { width, height, ...opts }),
+          notifyHuman: (message) => call("human.notify", { message }),
+        };
+        const desktopApi: ScriptDesktopApi = {
+          windows: (opts) => call("desktop.windows", { ...opts }),
+          launch: (cmd, args, opts) => call("desktop.launch", { cmd, args, ...opts }),
+          use: (winId, opts) => call("desktop.use", { winId, ...opts }),
+          wait: (opts) => call("desktop.wait", { ...opts }),
+          snapshot: (opts) => call("desktop.snapshot", { ...opts }),
+          read: (opts) => call("desktop.read", { ...opts }),
+          click: (ref, opts) => call("desktop.click", { ref, ...opts }),
+          fill: (ref, text, opts) => call("desktop.fill", { ref, text, ...opts }),
+          shot: (opts) => call("desktop.shot", { ...opts }),
+          key: (key, opts) => call("desktop.key", { key, ...opts }),
+          type: (text, opts) => call("desktop.type", { text, ...opts }),
+          configure: (opts) => call("desktop.configure", { ...opts }),
+          focus: (opts) => call("desktop.focus", { ...opts }),
+          close: (winId, opts) =>
+            call("desktop.close", { ...(winId ? { winId } : {}), ...opts }),
+          clipboard: (opts) => call("desktop.clipboard", { ...opts }),
+        };
+        try {
+          return await runDeskScript(
+            code,
+            api,
+            {
+              space,
+              mode,
+              timeoutMs: optFiniteNumber(params.timeoutMs),
+            },
+            desktopApi,
+          );
+        } finally {
+          scriptLife.abort();
+        }
+      }
+
+      case "browser.stop": {
+        await this.lifecycle.stopMode(mode);
+        this.spaces.clearMode(mode);
+        return { stopped: true, mode };
+      }
+
+      default:
+        throw new DeskError("UNKNOWN_METHOD", `Unknown RPC method: ${method}`);
+    }
+  }
+
+  private async invokeBrowser(
+    method: string,
+    params: Record<string, unknown>,
+    ctx: InvokeContext,
+  ): Promise<unknown> {
+    const { mode, space } = ctx;
+    const queueKey = `${mode}:${space}`;
+    const run = <T>(fn: () => Promise<T>, opts: { respectPause?: boolean } = {}) =>
+      this.queue.run(queueKey, fn, { ...opts, signal: ctx.signal });
+    const tabId = typeof params.tabId === "string" && params.tabId ? params.tabId : undefined;
+    const allowForeign = params.allowForeign === true;
+
+    switch (method) {
       case "tab.list": {
         // Attach to an already-running Chrome if present, but never launch Chrome as a side effect.
-        const cdp = await this.lifecycle.connectIfRunning(mode).catch(() => null);
-        if (cdp) this.spaces.syncTargets(mode, await cdp.getPageTargets());
+        const cdp = await this.lifecycle.connectIfRunning(mode, false).catch(() => null);
+        if (cdp) {
+          const targets = await cdp.getPageTargets().catch(() => null);
+          if (targets !== null) this.spaces.syncTargets(mode, targets);
+        }
         const all = params.all === true;
         return {
           mode,
@@ -464,13 +701,11 @@ export class DeskCore {
       }
 
       case "tab.new": {
-        return await run(
-          async () => {
-            const url = typeof params.url === "string" && params.url ? params.url : "about:blank";
-            const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-              newTab: true,
-              initialUrl: "about:blank",
-            });
+        const url = typeof params.url === "string" && params.url ? params.url : "about:blank";
+        return await this.runBrowserMutation(
+          ctx,
+          { newTab: true, initialUrl: "about:blank" },
+          async ({ cdp, tab, sessionId }) => {
             if (url !== "about:blank") {
               const nav = await navigatePage(cdp, sessionId, tab.tabId, url);
               tab.url = nav.url;
@@ -479,20 +714,43 @@ export class DeskCore {
             }
             return { outcome: "delivered", tabId: tab.tabId, url: tab.url, title: tab.title, space, mode };
           },
-          { respectPause: true },
         );
       }
 
       case "tab.use": {
-        const tabId = String(params.tabId || "");
-        if (!tabId) throw new DeskError("INVALID_PARAMS", "Missing 'tabId'");
-        const cdp = await this.lifecycle.ensureBrowser(mode);
-        this.spaces.syncTargets(mode, await cdp.getPageTargets());
-        const tab = this.spaces.setActiveTab(mode, space, tabId, params.allowForeign === true);
-        if (params.claim === true && tab.space === "human") {
-          this.spaces.claimTabForSpace(tab.tabId, space);
-        }
-        return { tabId: tab.tabId, url: tab.url, title: tab.title, space: tab.space, mode };
+        const targetTabId = String(params.tabId || "");
+        if (!targetTabId) throw new DeskError("INVALID_PARAMS", "Missing 'tabId'");
+        const claim = params.claim === true;
+        return await run(
+          async () => {
+            const cdp = await this.lifecycle.ensureBrowser(mode);
+            this.spaces.syncTargets(mode, await cdp.getPageTargets());
+            if (!claim) {
+              const tab = this.spaces.setActiveTab(mode, space, targetTabId, allowForeign);
+              return { tabId: tab.tabId, url: tab.url, title: tab.title, space: tab.space, mode };
+            }
+            const candidate = this.spaces.getTab(targetTabId);
+            if (!candidate || candidate.mode !== mode) {
+              throw new DeskError("TAB_NOT_FOUND", `Tab '${targetTabId}' not found in mode '${mode}'`);
+            }
+            // Serialize claim on target:<targetId> before own:<mode> (matching lock order) so
+            // in-flight reads on a human tab cannot race across ownership transfer.
+            const tab = await this.queue.run(
+              `target:${candidate.targetId}`,
+              async () =>
+                await this.ownership.run(`own:${mode}`, async () => {
+                  const chosen = this.spaces.setActiveTab(mode, space, targetTabId, allowForeign);
+                  if (chosen.space === UNOWNED_SPACE) {
+                    return this.spaces.claimTabForSpace(chosen.tabId, space);
+                  }
+                  return chosen;
+                }),
+              { respectPause: true, signal: ctx.signal },
+            );
+            return { tabId: tab.tabId, url: tab.url, title: tab.title, space: tab.space, mode };
+          },
+          { respectPause: claim },
+        );
       }
 
       case "tab.close": {
@@ -500,10 +758,9 @@ export class DeskCore {
           async () => {
             const cdp = await this.lifecycle.ensureBrowser(mode);
             this.spaces.syncTargets(mode, await cdp.getPageTargets());
-            const tab =
-              typeof params.tabId === "string" && params.tabId
-                ? this.spaces.getTab(params.tabId)
-                : this.spaces.getActiveTab(mode, space);
+            const tab = tabId
+              ? this.spaces.getTab(tabId)
+              : this.spaces.getActiveTab(mode, space);
             if (!tab || tab.mode !== mode) {
               throw new DeskError("TAB_NOT_FOUND", "No matching tab to close");
             }
@@ -513,7 +770,13 @@ export class DeskCore {
                 `Refusing to close tab '${tab.tabId}' owned by '${tab.space}' from space '${space}'`,
               );
             }
-            await this.closeTargetsKeepingWorkspaceAlive(mode, cdp, [tab.targetId], false);
+            await this.queue.run(
+              `target:${tab.targetId}`,
+              async () => {
+                await this.closeTargetsKeepingWorkspaceAlive(mode, cdp, [tab.targetId], false);
+              },
+              { respectPause: true, signal: ctx.signal },
+            );
             return { closed: true, tabId: tab.tabId };
           },
           { respectPause: true },
@@ -523,86 +786,93 @@ export class DeskCore {
       case "page.open": {
         const url = String(params.url || "");
         if (!url) throw new DeskError("INVALID_PARAMS", "Missing 'url'");
-        return await run(
-          async () => {
-            const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-              tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-              newTab: params.newTab === true,
-              createIfMissing: true,
-            });
+        return await this.runBrowserMutation(
+          ctx,
+          {
+            tabId,
+            newTab: params.newTab === true,
+            createIfMissing: true,
+            allowForeign,
+          },
+          async ({ cdp, tab, sessionId }) => {
             const res = await navigatePage(cdp, sessionId, tab.tabId, url);
             tab.url = res.url;
             tab.title = res.title;
             this.spaces.clearRefs(tab.tabId);
             return { ...res, space, mode };
           },
-          { respectPause: true },
         );
       }
 
       case "page.snapshot": {
-        return await run(async () => {
-          const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-            tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-            createIfMissing: false,
-          });
-          const snap = await captureAxSnapshot(cdp, sessionId, {
-            interactiveOnly: params.interactiveOnly === true,
-            maxNodes: typeof params.maxNodes === "number" ? params.maxNodes : undefined,
-            allocateRef: (backendNodeId) => this.spaces.allocateRef(tab.tabId, backendNodeId),
-          });
-          const snapshotId = this.spaces.storeSnapshotRefs(tab.tabId, snap.refToBackendNodeId);
-          const meta = await getPageMeta(cdp, sessionId);
-          tab.url = meta.url;
-          tab.title = meta.title;
+        return await this.runBrowserRead(
+          ctx,
+          { tabId, allowForeign },
+          async ({ cdp, tab, sessionId }) => {
+            const snap = await captureAxSnapshot(cdp, sessionId, {
+              interactiveOnly: params.interactiveOnly === true,
+              maxNodes: optFiniteNumber(params.maxNodes),
+              allocateRef: (backendNodeId) => this.spaces.allocateRef(tab.tabId, backendNodeId),
+            });
+            const snapshotId = this.spaces.storeSnapshotRefs(tab.tabId, snap.refToBackendNodeId);
+            const meta = await getPageMeta(cdp, sessionId);
+            tab.url = meta.url;
+            tab.title = meta.title;
 
-          const out: SnapshotResult = {
-            tabId: tab.tabId,
-            space,
-            mode,
-            url: meta.url,
-            title: meta.title,
-            snapshotId,
-            nodeCount: snap.nodes.length,
-            text: snap.text,
-            refs: snap.nodes.map((n) => ({
-              ref: n.ref,
-              role: n.role,
-              name: n.name,
-              ...(n.value !== undefined ? { value: n.value } : {}),
-              ...(n.checked !== undefined ? { checked: n.checked } : {}),
-              ...(n.disabled ? { disabled: true } : {}),
-              ...(n.expanded !== undefined ? { expanded: n.expanded } : {}),
-              ...(n.selected ? { selected: true } : {}),
-              ...(n.focused ? { focused: true } : {}),
-              ...(n.description ? { description: n.description } : {}),
-            })),
-          };
-          return out;
-        });
+            const out: SnapshotResult = {
+              tabId: tab.tabId,
+              space,
+              mode,
+              url: meta.url,
+              title: meta.title,
+              snapshotId,
+              nodeCount: snap.nodes.length,
+              text: snap.text,
+              refs: snap.nodes.map((n) => ({
+                ref: n.ref,
+                role: n.role,
+                name: n.name,
+                ...(n.value !== undefined ? { value: n.value } : {}),
+                ...(n.checked !== undefined ? { checked: n.checked } : {}),
+                ...(n.disabled ? { disabled: true } : {}),
+                ...(n.expanded !== undefined ? { expanded: n.expanded } : {}),
+                ...(n.selected ? { selected: true } : {}),
+                ...(n.focused ? { focused: true } : {}),
+                ...(n.description ? { description: n.description } : {}),
+              })),
+            };
+            return out;
+          },
+        );
       }
 
       case "page.read": {
-        return await run(async () => {
-          const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-            tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-            createIfMissing: false,
-          });
-          const maxChars = typeof params.maxChars === "number" ? params.maxChars : 16_000;
-          const res = await readPageText(cdp, sessionId, maxChars);
-          tab.url = res.url;
-          tab.title = res.title;
-          return { tabId: tab.tabId, space, mode, ...res };
-        });
+        return await this.runBrowserRead(
+          ctx,
+          { tabId, allowForeign },
+          async ({ cdp, tab, sessionId }) => {
+            const maxChars = optFiniteNumber(params.maxChars) ?? 16_000;
+            const res = await readPageText(cdp, sessionId, maxChars);
+            tab.url = res.url;
+            tab.title = res.title;
+            return { tabId: tab.tabId, space, mode, ...res };
+          },
+        );
       }
 
       case "page.click": {
-        return await run(
-          async () => {
-            const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-              tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-              createIfMissing: false,
-            });
+        let clickCount = 1;
+        if (params.clickCount !== undefined) {
+          const n = optFiniteNumber(params.clickCount);
+          if (n === undefined || !Number.isInteger(n) || n < 1 || n > 3) {
+            throw new DeskError("INVALID_PARAMS", "'clickCount' must be an integer between 1 and 3");
+          }
+          clickCount = n;
+        }
+        return await this.runBrowserMutation(
+          ctx,
+          { tabId, createIfMissing: false, allowForeign },
+          async ({ cdp, tab, sessionId }) => {
             const backendNodeId = this.resolveRefOrThrow(tab.tabId, params.ref);
             return await clickNode(cdp, sessionId, tab.tabId, backendNodeId, {
               targetId: tab.targetId,
@@ -610,35 +880,29 @@ export class DeskCore {
                 params.button === "right" || params.button === "middle"
                   ? params.button
                   : "left",
-              clickCount: typeof params.clickCount === "number" ? params.clickCount : 1,
+              clickCount,
               force: params.force === true,
             });
           },
-          { respectPause: true },
         );
       }
 
       case "page.hover": {
-        return await run(
-          async () => {
-            const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-              tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-              createIfMissing: false,
-            });
+        return await this.runBrowserMutation(
+          ctx,
+          { tabId, createIfMissing: false, allowForeign },
+          async ({ cdp, tab, sessionId }) => {
             const backendNodeId = this.resolveRefOrThrow(tab.tabId, params.ref);
             return await hoverNode(cdp, sessionId, tab.tabId, backendNodeId, { targetId: tab.targetId });
           },
-          { respectPause: true },
         );
       }
 
       case "page.fill": {
-        return await run(
-          async () => {
-            const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-              tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-              createIfMissing: false,
-            });
+        return await this.runBrowserMutation(
+          ctx,
+          { tabId, createIfMissing: false, allowForeign },
+          async ({ cdp, tab, sessionId }) => {
             const backendNodeId = this.resolveRefOrThrow(tab.tabId, params.ref);
             const text = String(params.text ?? "");
             return await fillNode(cdp, sessionId, tab.tabId, backendNodeId, text, {
@@ -647,103 +911,110 @@ export class DeskCore {
               submit: params.submit === true,
             });
           },
-          { respectPause: true },
         );
       }
 
       case "page.select": {
-        return await run(
-          async () => {
-            const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-              tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-              createIfMissing: false,
-            });
+        return await this.runBrowserMutation(
+          ctx,
+          { tabId, createIfMissing: false, allowForeign },
+          async ({ cdp, tab, sessionId }) => {
             const backendNodeId = this.resolveRefOrThrow(tab.tabId, params.ref);
             return await selectOptionNode(cdp, sessionId, tab.tabId, backendNodeId, String(params.value ?? ""));
           },
-          { respectPause: true },
         );
       }
 
       case "page.press": {
         const key = String(params.key || "");
         if (!key) throw new DeskError("INVALID_PARAMS", "Missing 'key'");
-        return await run(
-          async () => {
-            const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-              tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-              createIfMissing: false,
-            });
-            return await pressKey(cdp, sessionId, tab.tabId, key, { targetId: tab.targetId });
-          },
-          { respectPause: true },
+        return await this.runBrowserMutation(
+          ctx,
+          { tabId, createIfMissing: false, allowForeign },
+          async ({ cdp, tab, sessionId }) =>
+            await pressKey(cdp, sessionId, tab.tabId, key, { targetId: tab.targetId }),
         );
       }
 
       case "page.type": {
-        return await run(
-          async () => {
-            const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-              tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-              createIfMissing: false,
-            });
-            return await typeText(cdp, sessionId, tab.tabId, String(params.text ?? ""), { targetId: tab.targetId });
-          },
-          { respectPause: true },
+        return await this.runBrowserMutation(
+          ctx,
+          { tabId, createIfMissing: false, allowForeign },
+          async ({ cdp, tab, sessionId }) =>
+            await typeText(cdp, sessionId, tab.tabId, String(params.text ?? ""), { targetId: tab.targetId }),
         );
       }
 
       case "page.scroll": {
-        return await run(
-          async () => {
-            const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-              tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-              createIfMissing: false,
-            });
+        return await this.runBrowserMutation(
+          ctx,
+          { tabId, createIfMissing: false, allowForeign },
+          async ({ cdp, tab, sessionId }) => {
             const backendNodeId =
               typeof params.ref === "string" && params.ref.trim()
                 ? this.resolveRefOrThrow(tab.tabId, params.ref)
                 : undefined;
             return await scrollPage(cdp, sessionId, tab.tabId, {
-              deltaX: typeof params.deltaX === "number" ? params.deltaX : undefined,
-              deltaY: typeof params.deltaY === "number" ? params.deltaY : undefined,
+              deltaX: optFiniteNumber(params.deltaX),
+              deltaY: optFiniteNumber(params.deltaY),
               backendNodeId,
             });
           },
-          { respectPause: true },
         );
       }
 
       case "page.eval": {
         const expression = String(params.expression || "");
         if (!expression) throw new DeskError("INVALID_PARAMS", "Missing 'expression'");
-        return await run(
-          async () => {
-            const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-              tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-              createIfMissing: false,
-            });
-            return await evalPage(cdp, sessionId, tab.tabId, expression);
-          },
+        return await this.runBrowserMutation(
+          ctx,
+          { tabId, createIfMissing: false, allowForeign },
           // eval can submit forms / mutate the page, so it must honor a human pause too.
-          { respectPause: true },
+          async ({ cdp, tab, sessionId }) => await evalPage(cdp, sessionId, tab.tabId, expression),
         );
       }
 
       case "page.wait": {
-        return await run(async () => {
-          const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-            tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-            createIfMissing: false,
-          });
-          return await waitForCondition(cdp, sessionId, tab.tabId, {
-            timeMs: typeof params.timeMs === "number" ? params.timeMs : undefined,
-            text: typeof params.text === "string" ? params.text : undefined,
-            urlContains: typeof params.urlContains === "string" ? params.urlContains : undefined,
-            selector: typeof params.selector === "string" ? params.selector : undefined,
-            timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
-          });
-        });
+        // Hold the Space queue while waiting, but acquire `target:${targetId}` only for each
+        // poll check (not across sleep intervals) so the owning Space can mutate the tab and
+        // satisfy the waited condition without being blocked for up to 60s.
+        return await this.queue.run(
+          `${ctx.mode}:${ctx.space}`,
+          async () => {
+            const target = await this.ensureTab(ctx.mode, ctx.space, {
+              tabId,
+              createIfMissing: false,
+              forMutation: false,
+              allowForeign,
+            });
+            const runCheck = async <T>(fn: () => Promise<T>): Promise<T> =>
+              await this.queue.run(
+                `target:${target.tab.targetId}`,
+                async () => {
+                  const latest = this.spaces.getTab(target.tab.tabId);
+                  if (!latest || latest.mode !== ctx.mode) {
+                    throw new DeskError("TAB_NOT_FOUND", `Tab '${target.tab.tabId}' not found in mode '${ctx.mode}'`);
+                  }
+                  this.assertTabAccess(latest, ctx.space, {
+                    forMutation: false,
+                    allowForeign,
+                  });
+                  return await fn();
+                },
+                { respectPause: false, signal: ctx.signal },
+              );
+            return await waitForCondition(target.cdp, target.sessionId, target.tab.tabId, {
+              timeMs: optFiniteNumber(params.timeMs),
+              text: typeof params.text === "string" ? params.text : undefined,
+              urlContains: typeof params.urlContains === "string" ? params.urlContains : undefined,
+              selector: typeof params.selector === "string" ? params.selector : undefined,
+              timeoutMs: optFiniteNumber(params.timeoutMs),
+              signal: ctx.signal,
+              runCheck,
+            });
+          },
+          { respectPause: false, signal: ctx.signal },
+        );
       }
 
       case "page.screenshot": {
@@ -751,34 +1022,42 @@ export class DeskCore {
         if (outPath && !isAbsolute(outPath)) {
           throw new DeskError("INVALID_PARAMS", `'outPath' must be an absolute path (got '${outPath}')`);
         }
-        return await run(async () => {
-          const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-            tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-            createIfMissing: false,
-          });
-          return await captureScreenshot(cdp, sessionId, tab.tabId, this.config.shotsDir, {
-            targetId: tab.targetId,
-            outPath,
-            fullPage: params.fullPage === true,
-            includeBase64: params.includeBase64 === true,
-          });
-          // Screenshots activate the tab inside Chrome (visible to a human who took over), so honor pause.
-        }, { respectPause: true });
+        // Screenshots activate the tab inside Chrome (visible to a human who took over), so
+        // treat as mutating (honors pause, requires allowForeign on foreign/human tabs, serializes on target).
+        return await this.runBrowserMutation(
+          ctx,
+          { tabId, createIfMissing: false, allowForeign },
+          async ({ cdp, tab, sessionId }) =>
+            await captureScreenshot(cdp, sessionId, tab.tabId, this.config.shotsDir, {
+              targetId: tab.targetId,
+              outPath,
+              fullPage: params.fullPage === true,
+              includeBase64: params.includeBase64 === true,
+            }),
+        );
       }
 
       case "page.console": {
-        return await run(async () => {
-          const { tab } = await this.ensureTab(mode, space, {
-            tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-            createIfMissing: false,
-          });
+        const wantClear = params.clear === true;
+        if (wantClear) {
+          return await this.runBrowserMutation(
+            ctx,
+            { tabId, createIfMissing: false, allowForeign },
+            async ({ tab }) => {
+              const entries = this.telemetry.getEntries(tab.targetId, {
+                onlyErrors: params.onlyErrors === true,
+                limit: optFiniteNumber(params.limit) ?? 50,
+              });
+              this.telemetry.clear(tab.targetId);
+              return { tabId: tab.tabId, count: entries.length, entries };
+            },
+          );
+        }
+        return await this.runBrowserRead(ctx, { tabId, allowForeign }, async ({ tab }) => {
           const entries = this.telemetry.getEntries(tab.targetId, {
             onlyErrors: params.onlyErrors === true,
-            limit: typeof params.limit === "number" ? params.limit : 50,
+            limit: optFiniteNumber(params.limit) ?? 50,
           });
-          if (params.clear === true) {
-            this.telemetry.clear(tab.targetId);
-          }
           return { tabId: tab.tabId, count: entries.length, entries };
         });
       }
@@ -789,25 +1068,37 @@ export class DeskCore {
         if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
           throw new DeskError("INVALID_PARAMS", "Valid numeric 'width' and 'height' are required");
         }
-        return await run(
-          async () => {
-            const { cdp, tab, sessionId } = await this.ensureTab(mode, space, {
-              tabId: typeof params.tabId === "string" ? params.tabId : undefined,
-              createIfMissing: false,
-            });
-            return await setViewport(cdp, sessionId, tab.tabId, {
+        return await this.runBrowserMutation(
+          ctx,
+          { tabId, createIfMissing: false, allowForeign },
+          async ({ cdp, tab, sessionId }) =>
+            await setViewport(cdp, sessionId, tab.tabId, {
               width,
               height,
-              deviceScaleFactor:
-                typeof params.deviceScaleFactor === "number" ? params.deviceScaleFactor : undefined,
+              deviceScaleFactor: optFiniteNumber(params.deviceScaleFactor),
               mobile: params.mobile === true,
-            });
-          },
-          { respectPause: true },
+            }),
         );
       }
 
-      // ── Phase 2a: Wayland / Hyprland Desktop Control ─────────────────────────
+      default:
+        throw new DeskError("UNKNOWN_METHOD", `Unknown RPC method: ${method}`);
+    }
+  }
+
+  private async invokeDesktop(
+    method: string,
+    params: Record<string, unknown>,
+    ctx: InvokeContext,
+  ): Promise<unknown> {
+    const { space } = ctx;
+    const desktopQueueKey = `desktop:${space}`;
+    const runDesktop = <T>(fn: () => Promise<T>, opts: { respectPause?: boolean } = {}) =>
+      this.queue.run(desktopQueueKey, fn, { ...opts, signal: ctx.signal });
+    const runSeat = <T>(fn: () => Promise<T>, opts: { respectPause?: boolean } = {}) =>
+      this.queue.run(SEAT_QUEUE_KEY, fn, { ...opts, signal: ctx.signal });
+
+    switch (method) {
 
       case "desktop.windows": {
         this.desktop.touch(space);
@@ -832,7 +1123,7 @@ export class DeskCore {
               float: params.float === true,
               size,
               waitWindow: params.waitWindow !== false,
-              timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
+              timeoutMs: optFiniteNumber(params.timeoutMs),
               signal: ctx.signal,
             }),
           { respectPause: true },
@@ -878,8 +1169,8 @@ export class DeskCore {
           gone: params.gone === true,
           all: params.all === true,
           allowForeign: params.allowForeign === true,
-          timeMs: typeof params.timeMs === "number" ? params.timeMs : undefined,
-          timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
+          timeMs: optFiniteNumber(params.timeMs),
+          timeoutMs: optFiniteNumber(params.timeoutMs),
           signal: ctx.signal,
           waitIfPaused: async () => {
             if (!this.queue.isPaused) return false;
@@ -904,7 +1195,7 @@ export class DeskCore {
             {
               ...matchCtx,
               interactiveOnly: params.interactiveOnly === true,
-              maxNodes: typeof params.maxNodes === "number" ? params.maxNodes : undefined,
+              maxNodes: optFiniteNumber(params.maxNodes),
               allocateRef: (nodeKey) => this.desktop.allocateUiRef(win.winId, nodeKey),
               storeSnapshot: (refTargets) =>
                 this.desktop.storeWindowSnapshotRefs(win.winId, refTargets),
@@ -929,7 +1220,7 @@ export class DeskCore {
             win,
             {
               ...matchCtx,
-              maxChars: typeof params.maxChars === "number" ? params.maxChars : 16_000,
+              maxChars: optFiniteNumber(params.maxChars) ?? 16_000,
               signal: ctx.signal,
             },
             this.desktop.getAtspiRunner(),
@@ -1022,7 +1313,7 @@ export class DeskCore {
         const output = typeof params.output === "string" && params.output ? params.output : undefined;
         const region = typeof params.region === "string" && params.region ? params.region : undefined;
         const winId = typeof params.winId === "string" && params.winId ? params.winId : undefined;
-        const scale = typeof params.scale === "number" ? params.scale : undefined;
+        const scale = optFiniteNumber(params.scale);
 
         if ((winId ? 1 : 0) + (output ? 1 : 0) + (region ? 1 : 0) > 1) {
           throw new DeskError(
@@ -1102,7 +1393,7 @@ export class DeskCore {
               allowForeign: params.allowForeign === true,
             });
             const opts = {
-              delayMs: typeof params.delayMs === "number" ? params.delayMs : undefined,
+              delayMs: optFiniteNumber(params.delayMs),
               submit: params.submit === true,
               focus,
               hyprWorkspace: this.config.hyprWorkspace,
@@ -1205,75 +1496,6 @@ export class DeskCore {
           "INVALID_PARAMS",
           `Invalid clipboard action '${action}' (expected 'get', 'set', or 'clear')`,
         );
-      }
-
-      case "script.run": {
-        const code = String(params.code || "");
-        if (!code.trim()) throw new DeskError("INVALID_PARAMS", "Missing 'code'");
-        // Aborted when the script ends (done, error, or timeout) so its queued calls never run late.
-        const scriptLife = new AbortController();
-        const call = (m: string, p: Record<string, unknown> = {}) =>
-          this.invoke(m, { mode, space, ...p }, { signal: scriptLife.signal });
-        const api: ScriptDeskApi = {
-          open: (url, opts) => call("page.open", { url, ...opts }),
-          snapshot: (opts) => call("page.snapshot", { ...opts }),
-          read: (opts) => call("page.read", { ...opts }),
-          click: (ref, opts) => call("page.click", { ref, ...opts }),
-          fill: (ref, text, opts) => call("page.fill", { ref, text, ...opts }),
-          select: (ref, value, opts) => call("page.select", { ref, value, ...opts }),
-          hover: (ref, opts) => call("page.hover", { ref, ...opts }),
-          press: (key, opts) => call("page.press", { key, ...opts }),
-          type: (text, opts) => call("page.type", { text, ...opts }),
-          scroll: (opts) => call("page.scroll", { ...opts }),
-          eval: (expression, opts) => call("page.eval", { expression, ...opts }),
-          wait: (opts) => call("page.wait", { ...opts }),
-          screenshot: (opts) => call("page.screenshot", { ...opts }),
-          tabs: (opts) => call("tab.list", { ...opts }),
-          newTab: (url) => call("tab.new", { url }),
-          useTab: (tabId) => call("tab.use", { tabId }),
-          closeTab: (tabId) => call("tab.close", { tabId }),
-          console: (opts) => call("page.console", { ...opts }),
-          viewport: (width, height, opts) => call("page.viewport", { width, height, ...opts }),
-          notifyHuman: (message) => call("human.notify", { message }),
-        };
-        const desktopApi: ScriptDesktopApi = {
-          windows: (opts) => call("desktop.windows", { ...opts }),
-          launch: (cmd, args, opts) => call("desktop.launch", { cmd, args, ...opts }),
-          use: (winId, opts) => call("desktop.use", { winId, ...opts }),
-          wait: (opts) => call("desktop.wait", { ...opts }),
-          snapshot: (opts) => call("desktop.snapshot", { ...opts }),
-          read: (opts) => call("desktop.read", { ...opts }),
-          click: (ref, opts) => call("desktop.click", { ref, ...opts }),
-          fill: (ref, text, opts) => call("desktop.fill", { ref, text, ...opts }),
-          shot: (opts) => call("desktop.shot", { ...opts }),
-          key: (key, opts) => call("desktop.key", { key, ...opts }),
-          type: (text, opts) => call("desktop.type", { text, ...opts }),
-          configure: (opts) => call("desktop.configure", { ...opts }),
-          focus: (opts) => call("desktop.focus", { ...opts }),
-          close: (winId, opts) =>
-            call("desktop.close", { ...(winId ? { winId } : {}), ...opts }),
-          clipboard: (opts) => call("desktop.clipboard", { ...opts }),
-        };
-        try {
-          return await runDeskScript(
-            code,
-            api,
-            {
-              space,
-              mode,
-              timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
-            },
-            desktopApi,
-          );
-        } finally {
-          scriptLife.abort();
-        }
-      }
-
-      case "browser.stop": {
-        await this.lifecycle.stopMode(mode);
-        this.spaces.clearMode(mode);
-        return { stopped: true, mode };
       }
 
       default:

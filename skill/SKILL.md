@@ -69,7 +69,8 @@ EOF
 - `page.eval(fn, ...args)` or `page.eval(expr, { tabId? })` — **prefer passing a function** (no string-escaping bugs); **returns the evaluated value directly** (no `.data` unwrap)
 - `page.screenshot({ outPath?, fullPage?, tabId? })` → `{ path, ... }`
 - `page.console({ onlyErrors?, limit?, clear?, tabId? })` | `page.viewport(w, h, { deviceScaleFactor?, mobile?, tabId? })`
-- `page.tabs({ all? })` | `page.newTab(url?)` | `page.useTab(tabId)` | `page.closeTab(tabId?)` | `page.notifyHuman(message)` | `sleep(ms)`
+- `page.tabs({ all? })` | `page.newTab(url?)` | `page.useTab(tabId, { claim?, allowForeign? })` | `page.closeTab(tabId?)` | `page.notifyHuman(message)` | `sleep(ms)`
+- Browser tab ownership: `tab use <id>` selects a tab without transferring ownership; only `human` tabs can be claimed with `--claim` (claimed tabs are closed on `space close`), while tabs owned by another Space require per-call `allowForeign: true` (`--allow-foreign`) or switching to that Space.
 
 ### `desktop.*` API Contract (Wayland / Hyprland apps in the same `desk run` script)
 

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DeskConfig } from "../shared/config.ts";
 import type { BrowserMode } from "../shared/protocol.ts";
-import { ensureDir, sleep } from "../shared/util.ts";
+import { ensureDir, shellQuote, sleep } from "../shared/util.ts";
 import { CdpClient } from "../browser/cdp.ts";
 import { TelemetryStore } from "../browser/telemetry.ts";
 import { launchInSpecialWorkspace } from "../hyprland/workspace.ts";
@@ -22,16 +22,14 @@ interface BrowserRuntime {
   connecting?: Promise<CdpClient>;
 }
 
-function shellQuote(arg: string): string {
-  return `'${arg.replace(/'/g, `'\\''`)}'`;
-}
-
 export class BrowserLifecycle {
   private config: DeskConfig;
   private telemetry: TelemetryStore;
   private runtimes = new Map<BrowserMode, BrowserRuntime>();
+  private stopping = new Map<BrowserMode, Promise<void>>();
   private idleTimer: ReturnType<typeof setInterval>;
   private cdpEventHooks = new Set<(mode: BrowserMode, cdp: CdpClient) => void>();
+  private modeStoppedHooks = new Set<(mode: BrowserMode) => void>();
 
   constructor(config: DeskConfig, telemetry: TelemetryStore) {
     this.config = config;
@@ -46,32 +44,39 @@ export class BrowserLifecycle {
     this.cdpEventHooks.add(hook);
   }
 
-  getClientIfConnected(mode: BrowserMode): CdpClient | null {
+  onModeStopped(hook: (mode: BrowserMode) => void): void {
+    this.modeStoppedHooks.add(hook);
+  }
+
+  getClientIfConnected(mode: BrowserMode, touch = true): CdpClient | null {
+    if (this.stopping.has(mode)) return null;
     const rt = this.runtimes.get(mode);
     if (rt && rt.cdp.isConnected) {
-      rt.lastUsedAt = Date.now();
+      if (touch) rt.lastUsedAt = Date.now();
       return rt.cdp;
     }
     return null;
   }
 
-  async connectIfRunning(mode: BrowserMode): Promise<CdpClient | null> {
-    const existing = this.getClientIfConnected(mode);
+  async connectIfRunning(mode: BrowserMode, touch = true): Promise<CdpClient | null> {
+    if (this.stopping.has(mode)) return null;
+    const existing = this.getClientIfConnected(mode, touch);
     if (existing) return existing;
     const port = mode === "workspace" ? this.config.workspaceCdpPort : this.config.ephemeralCdpPort;
     const wsUrl = await this.probeWsUrl(port, 400);
     if (!wsUrl) return null;
-    return await this.ensureBrowser(mode);
+    return await this.ensureBrowser(mode, touch);
   }
 
-  async ensureBrowser(mode: BrowserMode): Promise<CdpClient> {
-    let rt = this.runtimes.get(mode);
-    if (rt?.cdp.isConnected) {
-      rt.lastUsedAt = Date.now();
-      return rt.cdp;
+  async ensureBrowser(mode: BrowserMode, touch = true): Promise<CdpClient> {
+    while (this.stopping.has(mode)) {
+      await this.stopping.get(mode);
     }
-    if (rt?.connecting) {
-      return await rt.connecting;
+
+    let rt = this.runtimes.get(mode);
+    if (rt && !rt.connecting && rt.cdp.isConnected) {
+      if (touch) rt.lastUsedAt = Date.now();
+      return rt.cdp;
     }
 
     if (!rt) {
@@ -92,10 +97,17 @@ export class BrowserLifecycle {
     }
 
     const runtime = rt;
-    runtime.connecting = this.connectOrSpawn(runtime).finally(() => {
-      runtime.connecting = undefined;
-    });
-    return await runtime.connecting;
+    if (!runtime.connecting) {
+      runtime.connecting = this.connectOrSpawn(runtime, touch).finally(() => {
+        runtime.connecting = undefined;
+      });
+    }
+    const cdp = await runtime.connecting;
+    if (this.stopping.has(mode) || this.runtimes.get(mode) !== runtime || !cdp.isConnected) {
+      return await this.ensureBrowser(mode, touch);
+    }
+    if (touch) runtime.lastUsedAt = Date.now();
+    return cdp;
   }
 
   private async probeWsUrl(port: number, timeoutMs = 1200): Promise<string | null> {
@@ -111,7 +123,7 @@ export class BrowserLifecycle {
     }
   }
 
-  private async connectOrSpawn(rt: BrowserRuntime): Promise<CdpClient> {
+  private async connectOrSpawn(rt: BrowserRuntime, touch = true): Promise<CdpClient> {
     let wsUrl = await this.probeWsUrl(rt.cdpPort);
 
     if (!wsUrl) {
@@ -136,7 +148,7 @@ export class BrowserLifecycle {
     await rt.cdp.connect(wsUrl);
     rt.detachTelemetry?.();
     rt.detachTelemetry = this.telemetry.attachClient(rt.cdp);
-    rt.lastUsedAt = Date.now();
+    if (touch) rt.lastUsedAt = Date.now();
 
     for (const hook of this.cdpEventHooks) {
       try {
@@ -204,37 +216,66 @@ export class BrowserLifecycle {
   }
 
   async stopMode(mode: BrowserMode): Promise<void> {
+    const existingStop = this.stopping.get(mode);
+    if (existingStop) {
+      await existingStop;
+      return;
+    }
+
     const rt = this.runtimes.get(mode);
     if (!rt) return;
 
-    try {
-      if (rt.cdp.isConnected) {
-        await rt.cdp.send("Browser.close", {}, undefined, 2000).catch(() => {});
+    const stopTask = (async () => {
+      if (rt.connecting) {
+        await rt.connecting.catch(() => {});
       }
-    } finally {
-      rt.detachTelemetry?.();
-      rt.cdp.close();
-      if (rt.child?.pid) {
-        try {
-          process.kill(-rt.child.pid, "SIGTERM");
-        } catch {
+      try {
+        if (rt.cdp.isConnected) {
+          await rt.cdp.send("Browser.close", {}, undefined, 2000).catch(() => {});
+        }
+      } finally {
+        rt.detachTelemetry?.();
+        rt.detachTelemetry = undefined;
+        rt.cdp.close();
+        if (rt.child?.pid) {
           try {
-            rt.child.kill("SIGTERM");
+            process.kill(-rt.child.pid, "SIGTERM");
+          } catch {
+            try {
+              rt.child.kill("SIGTERM");
+            } catch {}
+          }
+        }
+        if (rt.tempProfile && rt.profileDir) {
+          try {
+            rmSync(rt.profileDir, { recursive: true, force: true });
+          } catch {}
+        }
+        if (this.runtimes.get(mode) === rt) {
+          this.runtimes.delete(mode);
+        }
+        for (const hook of this.modeStoppedHooks) {
+          try {
+            hook(mode);
           } catch {}
         }
       }
-      if (rt.tempProfile && rt.profileDir) {
-        try {
-          rmSync(rt.profileDir, { recursive: true, force: true });
-        } catch {}
+    })();
+
+    this.stopping.set(mode, stopTask);
+    try {
+      await stopTask;
+    } finally {
+      if (this.stopping.get(mode) === stopTask) {
+        this.stopping.delete(mode);
       }
-      this.runtimes.delete(mode);
     }
   }
 
-  private async reapIdleEphemeral(): Promise<void> {
+  async reapIdleEphemeral(): Promise<void> {
+    if (this.stopping.has("ephemeral")) return;
     const rt = this.runtimes.get("ephemeral");
-    if (!rt) return;
+    if (!rt || rt.connecting) return;
     if (Date.now() - rt.lastUsedAt >= this.config.ephemeralIdleMs) {
       await this.stopMode("ephemeral");
     }

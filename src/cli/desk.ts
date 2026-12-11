@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import net from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,7 +21,7 @@ function defaultSpace(): string {
 // the CLI reports failure while the action still runs and agents retry into duplicate submissions.
 const RPC_TIMEOUT_MS = 300_000;
 
-function sendUnixRpc(
+export function sendUnixRpc(
   socketPath: string,
   method: string,
   params: Record<string, unknown>,
@@ -50,6 +50,14 @@ function sendUnixRpc(
       client.write(`${payload}\n`);
     });
 
+    const parseEnvelope = (raw: string): RpcResponse => {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || typeof (parsed as RpcResponse).ok !== "boolean") {
+        throw new Error(`Invalid RPC response envelope for '${method}'`);
+      }
+      return parsed as RpcResponse;
+    };
+
     client.on("data", (chunk) => {
       buf += chunk;
       const idx = buf.indexOf("\n");
@@ -59,12 +67,38 @@ function sendUnixRpc(
         const line = buf.slice(0, idx);
         client.end();
         try {
-          resolve(JSON.parse(line) as RpcResponse);
+          resolve(parseEnvelope(line));
         } catch (err) {
           reject(err instanceof Error ? err : new Error(String(err)));
         }
       }
     });
+
+    const settleDisconnect = () => {
+      if (settled) return;
+      const trimmed = buf.trim();
+      if (trimmed) {
+        try {
+          const parsed = parseEnvelope(trimmed);
+          settled = true;
+          clearTimeout(timer);
+          resolve(parsed);
+          return;
+        } catch {
+          // Incomplete or invalid JSON before EOF; fall through to disconnect error.
+        }
+      }
+      settled = true;
+      clearTimeout(timer);
+      reject(
+        new Error(
+          `Connection to deskd closed before '${method}' responded (daemon may have restarted or crashed)`,
+        ),
+      );
+    };
+
+    client.on("end", settleDisconnect);
+    client.on("close", settleDisconnect);
 
     client.on("error", (err) => {
       if (!settled) {
@@ -248,44 +282,64 @@ function parseSizeWxH(raw: string): [number, number] {
 
 function requireFlagOperand(args: string[], idx: number, flag: string): string {
   const next = args[idx + 1];
-  if (next === undefined || (next.startsWith("-") && !/^-\d/.test(next))) {
+  if (next === undefined || next.trim() === "" || (next.startsWith("-") && !/^-\d/.test(next))) {
     throw new Error(`Missing value for '${flag}'`);
   }
   return next;
 }
 
-type WinFlagKind = "boolean" | "string" | "number";
-type WinFlagSchema = Record<string, WinFlagKind | { kind: WinFlagKind; short: string }>;
+type CommandFlagKind = "boolean" | "string" | "number";
+type CommandFlagSchema = Record<
+  string,
+  CommandFlagKind | { kind: CommandFlagKind; short: string }
+>;
 
 const NEG_POS_PREFIX = "\0NEG:";
 
-function parseWinFlags(
-  sub: string,
+function parseCommandFlags(
+  cmdLabel: string,
   args: string[],
-  schema: WinFlagSchema,
-  opts: { allowPositionals?: boolean } = {},
+  schema: CommandFlagSchema,
+  opts: { allowPositionals?: boolean; allowFreeTextDash?: boolean } = {},
 ): {
   values: Record<string, string | boolean | undefined>;
   numbers: Record<string, number | undefined>;
   positionals: string[];
 } {
   const allowPositionals = opts.allowPositionals ?? true;
+  const allowFreeTextDash = opts.allowFreeTextDash ?? false;
   const utilOpts: Record<string, { type: "boolean" | "string"; short?: string }> = {};
+  const knownFlags = new Set<string>();
   const valueFlags = new Set<string>();
+  const stringValueFlags = new Set<string>();
   const numberKeys = new Set<string>();
 
   for (const [name, def] of Object.entries(schema)) {
     const kind = typeof def === "string" ? def : def.kind;
     const short = typeof def === "string" ? undefined : def.short;
     utilOpts[name] = { type: kind === "boolean" ? "boolean" : "string", ...(short ? { short } : {}) };
+    knownFlags.add(`--${name}`);
+    if (short) knownFlags.add(`-${short}`);
     if (kind !== "boolean") {
       valueFlags.add(`--${name}`);
       if (short) valueFlags.add(`-${short}`);
+      if (kind === "string") {
+        stringValueFlags.add(`--${name}`);
+        if (short) stringValueFlags.add(`-${short}`);
+      }
     }
     if (kind === "number") numberKeys.add(name);
   }
 
-  // Pre-normalize negative numbers so `--x -20` binds to `--x` and standalone `-25` positionals survive `strict: true`.
+  const isKnownFlagToken = (tok: string): boolean => {
+    if (knownFlags.has(tok)) return true;
+    const eqIdx = tok.indexOf("=");
+    if (eqIdx > 0 && knownFlags.has(tok.slice(0, eqIdx))) return true;
+    return false;
+  };
+
+  // Pre-normalize negative numbers (and dash-prefixed string option operands / free-text positionals)
+  // so `--x -20`, `--text "-foo"`, `--code "-x"`, and free-text commands work under `strict: true`.
   const normalized: string[] = [];
   let afterSep = false;
   for (let i = 0; i < args.length; i++) {
@@ -300,12 +354,23 @@ function parseWinFlags(
       continue;
     }
     const next = args[i + 1];
-    if (valueFlags.has(tok) && next !== undefined && /^-\d/.test(next)) {
+    if (
+      valueFlags.has(tok) &&
+      next !== undefined &&
+      next.startsWith("-") &&
+      next !== "--" &&
+      !isKnownFlagToken(next) &&
+      (/^-(?:\d|\.\d)/.test(next) || stringValueFlags.has(tok))
+    ) {
       normalized.push(`${tok}=${next}`);
       i++;
       continue;
     }
-    if (/^-\d/.test(tok)) {
+    if (/^-(?:\d|\.\d)/.test(tok)) {
+      normalized.push(`${NEG_POS_PREFIX}${tok}`);
+      continue;
+    }
+    if (allowFreeTextDash && tok.startsWith("-") && tok !== "-" && !isKnownFlagToken(tok)) {
       normalized.push(`${NEG_POS_PREFIX}${tok}`);
       continue;
     }
@@ -325,11 +390,14 @@ function parseWinFlags(
     const msg = errorMessage(err);
     if (code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE") {
       const m = /Option '(-{1,2}[A-Za-z0-9][\w-]*)/.exec(msg);
-      throw new Error(`Missing value for '${m ? m[1] : `win ${sub}`}'`);
+      if (/does not take an argument/i.test(msg)) {
+        throw new Error(`Option '${m ? m[1] : cmdLabel}' does not take a value`);
+      }
+      throw new Error(`Missing value for '${m ? m[1] : cmdLabel}'`);
     }
     if (code === "ERR_PARSE_ARGS_UNKNOWN_OPTION") {
       const m = /Unknown option '([^']+)'/.exec(msg);
-      throw new Error(`Unknown win ${sub} option '${m ? m[1] : msg}'`);
+      throw new Error(`Unknown ${cmdLabel} option '${m ? m[1] : msg}'`);
     }
     throw err;
   }
@@ -338,7 +406,7 @@ function parseWinFlags(
     p.startsWith(NEG_POS_PREFIX) ? p.slice(NEG_POS_PREFIX.length) : p,
   );
   if (!allowPositionals && positionals.length > 0) {
-    throw new Error(`Unexpected positional argument '${positionals[0]}' for 'desk win ${sub}'`);
+    throw new Error(`Unexpected positional argument '${positionals[0]}' for 'desk ${cmdLabel}'`);
   }
 
   const values = parsed.values as Record<string, string | boolean | undefined>;
@@ -357,11 +425,27 @@ function parseWinFlags(
   return { values, numbers, positionals };
 }
 
+export interface ParseCliOptions {
+  readStdin?: () => Promise<string>;
+  readFile?: (p: string) => string;
+  isTTY?: boolean;
+}
+
+export interface ParsedCliCommand {
+  help?: boolean;
+  json: boolean;
+  method: string;
+  params: Record<string, unknown>;
+}
+
 async function parseClipArgs(
   args: string[],
   base: Record<string, unknown>,
+  opts: Pick<ParseCliOptions, "readStdin" | "isTTY"> = {},
 ): Promise<{ method: string; params: Record<string, unknown> }> {
-  const { values, positionals } = parseWinFlags("clip", args, {
+  const readStdinFn = opts.readStdin ?? readStdin;
+  const isTTY = opts.isTTY ?? Boolean(process.stdin.isTTY);
+  const { values, positionals } = parseCommandFlags("clip", args, {
     primary: "boolean",
     sensitive: "boolean",
     stdin: "boolean",
@@ -379,10 +463,10 @@ async function parseClipArgs(
   }
   if (sub === "set") {
     const rest = positionals.slice(1);
-    if (!useStdin && rest.length === 0 && process.stdin.isTTY) {
+    if (!useStdin && rest.length === 0 && isTTY) {
       throw new Error("Usage: desk clip set <text> [--sensitive] (or pipe stdin / pass --stdin)");
     }
-    const text = useStdin || rest.length === 0 ? await readStdin() : rest.join(" ");
+    const text = useStdin || rest.length === 0 ? await readStdinFn() : rest.join(" ");
     return {
       method: "desktop.clipboard",
       params: { ...base, action: "set", text, sensitive, primary },
@@ -400,6 +484,7 @@ export async function parseDesktopCommand(
   args: string[],
   base: Record<string, unknown>,
   globalWinId?: string,
+  opts: Pick<ParseCliOptions, "readStdin" | "isTTY"> = {},
 ): Promise<{ method: string; params: Record<string, unknown> }> {
   const sub = args[0];
   const rest = args.slice(1);
@@ -417,7 +502,7 @@ export async function parseDesktopCommand(
   };
 
   if (!sub || sub === "list" || sub === "windows") {
-    const { values } = parseWinFlags("list", rest, { all: "boolean" }, { allowPositionals: false });
+    const { values } = parseCommandFlags("win list", rest, { all: "boolean" }, { allowPositionals: false });
     return {
       method: "desktop.windows",
       params: { ...desktopBase, all: Boolean(values.all) },
@@ -450,8 +535,8 @@ export async function parseDesktopCommand(
       cmdSlice = rest.slice(splitAt);
     }
 
-    const { values, numbers } = parseWinFlags(
-      "launch",
+    const { values, numbers } = parseCommandFlags(
+      "win launch",
       optSlice,
       {
         float: "boolean",
@@ -490,7 +575,7 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "use") {
-    const { values, positionals } = parseWinFlags("use", rest, {
+    const { values, positionals } = parseCommandFlags("win use", rest, {
       claim: "boolean",
       "allow-foreign": "boolean",
     });
@@ -509,8 +594,8 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "snap" || sub === "snapshot") {
-    const { values, numbers } = parseWinFlags(
-      "snap",
+    const { values, numbers } = parseCommandFlags(
+      "win snap",
       rest,
       {
         ...WIN_COMMON_OPTS,
@@ -530,8 +615,8 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "read") {
-    const { values, numbers } = parseWinFlags(
-      "read",
+    const { values, numbers } = parseCommandFlags(
+      "win read",
       rest,
       { ...WIN_COMMON_OPTS, max: "number" },
       { allowPositionals: false },
@@ -546,7 +631,7 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "click") {
-    const { values, positionals } = parseWinFlags("click", rest, {
+    const { values, positionals } = parseCommandFlags("win click", rest, {
       ...WIN_COMMON_OPTS,
       action: "string",
     });
@@ -564,7 +649,7 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "fill") {
-    const { values, positionals } = parseWinFlags("fill", rest, {
+    const { values, positionals } = parseCommandFlags("win fill", rest, {
       ...WIN_COMMON_OPTS,
       "no-clear": "boolean",
       submit: "boolean",
@@ -587,8 +672,8 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "wait") {
-    const { values, numbers } = parseWinFlags(
-      "wait",
+    const { values, numbers } = parseCommandFlags(
+      "win wait",
       rest,
       {
         ...WIN_COMMON_OPTS,
@@ -620,7 +705,7 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "shot" || sub === "screenshot") {
-    const { values, numbers, positionals } = parseWinFlags("shot", rest, {
+    const { values, numbers, positionals } = parseCommandFlags("win shot", rest, {
       ...WIN_COMMON_OPTS,
       output: "string",
       region: "string",
@@ -644,7 +729,7 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "key" || sub === "press") {
-    const { values, positionals } = parseWinFlags("key", rest, WIN_COMMON_OPTS);
+    const { values, positionals } = parseCommandFlags("win key", rest, WIN_COMMON_OPTS);
     if (!positionals[0] || positionals.length > 1) {
       throw new Error("Usage: desk win key <chord> [--win wN] [--allow-foreign]");
     }
@@ -658,7 +743,7 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "type") {
-    const { values, numbers, positionals } = parseWinFlags("type", rest, {
+    const { values, numbers, positionals } = parseCommandFlags("win type", rest, {
       ...WIN_COMMON_OPTS,
       delay: "number",
       submit: "boolean",
@@ -681,7 +766,7 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "resize") {
-    const { values, positionals } = parseWinFlags("resize", rest, WIN_COMMON_OPTS);
+    const { values, positionals } = parseCommandFlags("win resize", rest, WIN_COMMON_OPTS);
     const w = Number(positionals[0]);
     const h = Number(positionals[1]);
     if (positionals.length !== 2 || !Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
@@ -697,8 +782,8 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "move") {
-    const { values, numbers } = parseWinFlags(
-      "move",
+    const { values, numbers } = parseCommandFlags(
+      "win move",
       rest,
       {
         ...WIN_COMMON_OPTS,
@@ -745,8 +830,8 @@ export async function parseDesktopCommand(
         normRest.push(a);
       }
     }
-    const { values } = parseWinFlags(
-      "state",
+    const { values } = parseCommandFlags(
+      "win state",
       normRest,
       {
         ...WIN_COMMON_OPTS,
@@ -778,7 +863,7 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "focus") {
-    const { values, positionals } = parseWinFlags("focus", rest, WIN_COMMON_OPTS);
+    const { values, positionals } = parseCommandFlags("win focus", rest, WIN_COMMON_OPTS);
     if (positionals.length > 1) {
       throw new Error("Usage: desk win focus [wN] [--allow-foreign]");
     }
@@ -788,7 +873,7 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "close") {
-    const { values, positionals } = parseWinFlags("close", rest, {
+    const { values, positionals } = parseCommandFlags("win close", rest, {
       ...WIN_COMMON_OPTS,
       force: "boolean",
     });
@@ -807,20 +892,25 @@ export async function parseDesktopCommand(
   }
 
   if (sub === "clip" || sub === "clipboard") {
-    return await parseClipArgs(rest, desktopBase);
+    return await parseClipArgs(rest, desktopBase, opts);
   }
 
   throw new Error(`Unknown win subcommand: ${sub}. Run 'desk --help'.`);
 }
 
-async function main(): Promise<void> {
-  const config = loadConfig();
-  const parsed = parseGlobalFlags(process.argv.slice(2));
+export async function parseCliCommand(
+  argv: string[],
+  opts: ParseCliOptions = {},
+): Promise<ParsedCliCommand> {
+  const readStdinFn = opts.readStdin ?? readStdin;
+  const readFileFn = opts.readFile ?? ((p: string) => readFileSync(p, "utf8"));
+  const isTTY = opts.isTTY ?? Boolean(process.stdin.isTTY);
+
+  const parsed = parseGlobalFlags(argv);
   const [cmd, ...args] = parsed.rest;
 
   if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
-    printHelp();
-    return;
+    return { help: true, json: parsed.json, method: "", params: {} };
   }
 
   const base: Record<string, unknown> = {
@@ -828,311 +918,552 @@ async function main(): Promise<void> {
     space: parsed.space,
     ...(parsed.tabId ? { tabId: parsed.tabId } : {}),
   };
-
-  let method = "";
-  let params: Record<string, unknown> = { ...base };
+  const pageCommonOpts = { "allow-foreign": "boolean" as const };
+  const withPageCommon = (values: Record<string, string | boolean | undefined>) => ({
+    ...base,
+    ...(values["allow-foreign"] ? { allowForeign: true } : {}),
+  });
 
   switch (cmd) {
-    case "status":
-      method = "status";
-      break;
+    case "status": {
+      parseCommandFlags("status", args, {}, { allowPositionals: false });
+      return { json: parsed.json, method: "status", params: { ...base } };
+    }
 
     case "open": {
-      const newTab = args.includes("--new");
-      const url = args.find((a) => !a.startsWith("-"));
-      if (!url) throw new Error("Usage: desk open <url> [--new]");
-      method = "page.open";
-      params = { ...base, url, newTab };
-      break;
+      const { values, positionals } = parseCommandFlags("open", args, {
+        ...pageCommonOpts,
+        new: "boolean",
+      });
+      if (positionals.length !== 1) {
+        throw new Error("Usage: desk open <url> [--new] [--allow-foreign]");
+      }
+      return {
+        json: parsed.json,
+        method: "page.open",
+        params: { ...withPageCommon(values), url: positionals[0], newTab: Boolean(values.new) },
+      };
     }
 
     case "snap":
     case "snapshot": {
-      let interactiveOnly = false;
-      let maxNodes: number | undefined;
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === "-i" || args[i] === "--interactive") interactiveOnly = true;
-        else if (args[i] === "--max" && args[i + 1]) maxNodes = Number(args[++i]);
-      }
-      method = "page.snapshot";
-      params = { ...base, interactiveOnly, ...(maxNodes ? { maxNodes } : {}) };
-      break;
+      const { values, numbers } = parseCommandFlags(
+        "snap",
+        args,
+        {
+          ...pageCommonOpts,
+          interactive: { kind: "boolean", short: "i" },
+          max: "number",
+        },
+        { allowPositionals: false },
+      );
+      return {
+        json: parsed.json,
+        method: "page.snapshot",
+        params: {
+          ...withPageCommon(values),
+          interactiveOnly: Boolean(values.interactive),
+          ...(numbers.max !== undefined ? { maxNodes: numbers.max } : {}),
+        },
+      };
     }
 
     case "read": {
-      let maxChars: number | undefined;
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === "--max" && args[i + 1]) maxChars = Number(args[++i]);
-      }
-      method = "page.read";
-      params = { ...base, ...(maxChars ? { maxChars } : {}) };
-      break;
+      const { values, numbers } = parseCommandFlags(
+        "read",
+        args,
+        { ...pageCommonOpts, max: "number" },
+        { allowPositionals: false },
+      );
+      return {
+        json: parsed.json,
+        method: "page.read",
+        params: {
+          ...withPageCommon(values),
+          ...(numbers.max !== undefined ? { maxChars: numbers.max } : {}),
+        },
+      };
     }
 
     case "click": {
-      const ref = args.find((a) => !a.startsWith("-"));
-      if (!ref) throw new Error("Usage: desk click <@eN> [--right|--double|--force]");
-      method = "page.click";
-      params = {
-        ...base,
-        ref,
-        button: args.includes("--right") ? "right" : "left",
-        clickCount: args.includes("--double") ? 2 : 1,
-        force: args.includes("--force"),
+      const { values, positionals } = parseCommandFlags("click", args, {
+        ...pageCommonOpts,
+        right: "boolean",
+        double: "boolean",
+        force: "boolean",
+      });
+      if (positionals.length !== 1) {
+        throw new Error("Usage: desk click <@eN> [--right|--double|--force] [--allow-foreign]");
+      }
+      return {
+        json: parsed.json,
+        method: "page.click",
+        params: {
+          ...withPageCommon(values),
+          ref: positionals[0],
+          button: values.right ? "right" : "left",
+          clickCount: values.double ? 2 : 1,
+          force: Boolean(values.force),
+        },
       };
-      break;
     }
 
     case "hover": {
-      const ref = args[0];
-      if (!ref) throw new Error("Usage: desk hover <@eN>");
-      method = "page.hover";
-      params = { ...base, ref };
-      break;
+      const { values, positionals } = parseCommandFlags("hover", args, pageCommonOpts);
+      if (positionals.length !== 1) {
+        throw new Error("Usage: desk hover <@eN> [--allow-foreign]");
+      }
+      return {
+        json: parsed.json,
+        method: "page.hover",
+        params: { ...withPageCommon(values), ref: positionals[0] },
+      };
     }
 
     case "fill": {
-      const positional: string[] = [];
-      let clear = true;
-      let submit = false;
-      for (const a of args) {
-        if (a === "--no-clear") clear = false;
-        else if (a === "--submit") submit = true;
-        else positional.push(a);
+      const { values, positionals } = parseCommandFlags(
+        "fill",
+        args,
+        {
+          ...pageCommonOpts,
+          "no-clear": "boolean",
+          submit: "boolean",
+        },
+        { allowFreeTextDash: true },
+      );
+      if (positionals.length < 2) {
+        throw new Error("Usage: desk fill <@eN> <text> [--no-clear] [--submit] [--allow-foreign]");
       }
-      if (positional.length < 2) throw new Error("Usage: desk fill <@eN> <text> [--no-clear] [--submit]");
-      method = "page.fill";
-      params = { ...base, ref: positional[0], text: positional.slice(1).join(" "), clear, submit };
-      break;
+      return {
+        json: parsed.json,
+        method: "page.fill",
+        params: {
+          ...withPageCommon(values),
+          ref: positionals[0],
+          text: positionals.slice(1).join(" "),
+          clear: !values["no-clear"],
+          submit: Boolean(values.submit),
+        },
+      };
     }
 
     case "select": {
-      if (args.length < 2) throw new Error("Usage: desk select <@eN> <value-or-label>");
-      method = "page.select";
-      params = { ...base, ref: args[0], value: args.slice(1).join(" ") };
-      break;
+      const { values, positionals } = parseCommandFlags("select", args, pageCommonOpts, {
+        allowFreeTextDash: true,
+      });
+      if (positionals.length < 2) {
+        throw new Error("Usage: desk select <@eN> <value-or-label> [--allow-foreign]");
+      }
+      return {
+        json: parsed.json,
+        method: "page.select",
+        params: {
+          ...withPageCommon(values),
+          ref: positionals[0],
+          value: positionals.slice(1).join(" "),
+        },
+      };
     }
 
     case "press": {
-      if (!args[0]) throw new Error("Usage: desk press <key>");
-      method = "page.press";
-      params = { ...base, key: args[0] };
-      break;
+      const { values, positionals } = parseCommandFlags("press", args, pageCommonOpts, {
+        allowFreeTextDash: true,
+      });
+      if (positionals.length !== 1) {
+        throw new Error("Usage: desk press <key> [--allow-foreign]");
+      }
+      return {
+        json: parsed.json,
+        method: "page.press",
+        params: { ...withPageCommon(values), key: positionals[0] },
+      };
     }
 
     case "type": {
-      const text = args.join(" ");
-      if (!text) throw new Error("Usage: desk type <text>");
-      method = "page.type";
-      params = { ...base, text };
-      break;
+      const { values, positionals } = parseCommandFlags("type", args, pageCommonOpts, {
+        allowFreeTextDash: true,
+      });
+      const text = positionals.join(" ");
+      if (!text) {
+        throw new Error("Usage: desk type <text> [--allow-foreign]");
+      }
+      return { json: parsed.json, method: "page.type", params: { ...withPageCommon(values), text } };
     }
 
     case "scroll": {
-      let deltaY: number | undefined;
-      let deltaX: number | undefined;
-      let ref: string | undefined;
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === "--y" && args[i + 1]) deltaY = Number(args[++i]);
-        else if (args[i] === "--x" && args[i + 1]) deltaX = Number(args[++i]);
-        else if (args[i] === "--ref" && args[i + 1]) ref = args[++i];
-        else if (args[i].startsWith("@")) ref = args[i];
+      const { values, numbers, positionals } = parseCommandFlags("scroll", args, {
+        ...pageCommonOpts,
+        y: "number",
+        x: "number",
+        ref: "string",
+      });
+      if (positionals.length > 1 || (positionals.length === 1 && typeof values.ref === "string")) {
+        throw new Error("Usage: desk scroll [--y N] [--x N] [--ref @eN | @eN] [--allow-foreign]");
       }
-      method = "page.scroll";
-      params = { ...base, ...(deltaY !== undefined ? { deltaY } : {}), ...(deltaX !== undefined ? { deltaX } : {}), ...(ref ? { ref } : {}) };
-      break;
+      const ref = (values.ref as string | undefined) ?? positionals[0];
+      return {
+        json: parsed.json,
+        method: "page.scroll",
+        params: {
+          ...withPageCommon(values),
+          ...(numbers.y !== undefined ? { deltaY: numbers.y } : {}),
+          ...(numbers.x !== undefined ? { deltaX: numbers.x } : {}),
+          ...(ref ? { ref } : {}),
+        },
+      };
     }
 
     case "eval": {
-      let expression = "";
-      if (args.includes("--stdin") || args.length === 0) {
-        expression = await readStdin();
-      } else {
-        expression = args.join(" ");
+      const { values, positionals } = parseCommandFlags(
+        "eval",
+        args,
+        {
+          ...pageCommonOpts,
+          stdin: "boolean",
+        },
+        { allowFreeTextDash: true },
+      );
+      if (values.stdin && positionals.length > 0) {
+        throw new Error("Usage: desk eval <js-expr | --stdin> [--allow-foreign]");
       }
-      method = "page.eval";
-      params = { ...base, expression };
-      break;
+      const expression =
+        values.stdin || positionals.length === 0 ? await readStdinFn() : positionals.join(" ");
+      return {
+        json: parsed.json,
+        method: "page.eval",
+        params: { ...withPageCommon(values), expression },
+      };
     }
 
     case "wait": {
-      const p: Record<string, unknown> = { ...base };
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === "--ms" && args[i + 1]) p.timeMs = Number(args[++i]);
-        else if (args[i] === "--text" && args[i + 1]) p.text = args[++i];
-        else if (args[i] === "--url" && args[i + 1]) p.urlContains = args[++i];
-        else if (args[i] === "--selector" && args[i + 1]) p.selector = args[++i];
-        else if (args[i] === "--timeout" && args[i + 1]) p.timeoutMs = Number(args[++i]);
-      }
-      method = "page.wait";
-      params = p;
-      break;
+      const { values, numbers } = parseCommandFlags(
+        "wait",
+        args,
+        {
+          ...pageCommonOpts,
+          ms: "number",
+          text: "string",
+          url: "string",
+          selector: "string",
+          timeout: "number",
+        },
+        { allowPositionals: false },
+      );
+      return {
+        json: parsed.json,
+        method: "page.wait",
+        params: {
+          ...withPageCommon(values),
+          ...(numbers.ms !== undefined ? { timeMs: numbers.ms } : {}),
+          ...(typeof values.text === "string" ? { text: values.text } : {}),
+          ...(typeof values.url === "string" ? { urlContains: values.url } : {}),
+          ...(typeof values.selector === "string" ? { selector: values.selector } : {}),
+          ...(numbers.timeout !== undefined ? { timeoutMs: numbers.timeout } : {}),
+        },
+      };
     }
 
     case "shot":
     case "screenshot": {
-      const fullPage = args.includes("--full");
-      const outArg = args.find((a) => !a.startsWith("-"));
-      method = "page.screenshot";
+      const { values, positionals } = parseCommandFlags("shot", args, {
+        ...pageCommonOpts,
+        full: "boolean",
+      });
+      if (positionals.length > 1) {
+        throw new Error("Usage: desk shot [out.png] [--full] [--allow-foreign]");
+      }
       // The daemon requires absolute paths; resolve against the caller's cwd, not deskd's.
-      params = { ...base, fullPage, ...(outArg ? { outPath: resolve(outArg) } : {}) };
-      break;
+      return {
+        json: parsed.json,
+        method: "page.screenshot",
+        params: {
+          ...withPageCommon(values),
+          fullPage: Boolean(values.full),
+          ...(positionals[0] ? { outPath: resolve(positionals[0]) } : {}),
+        },
+      };
     }
 
     case "console": {
-      let onlyErrors = false;
-      let clear = false;
-      let limit: number | undefined;
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === "--errors") onlyErrors = true;
-        else if (args[i] === "--clear") clear = true;
-        else if (args[i] === "--limit" && args[i + 1]) limit = Number(args[++i]);
-      }
-      method = "page.console";
-      params = { ...base, onlyErrors, clear, ...(limit ? { limit } : {}) };
-      break;
+      const { values, numbers } = parseCommandFlags(
+        "console",
+        args,
+        {
+          ...pageCommonOpts,
+          errors: "boolean",
+          clear: "boolean",
+          limit: "number",
+        },
+        { allowPositionals: false },
+      );
+      return {
+        json: parsed.json,
+        method: "page.console",
+        params: {
+          ...withPageCommon(values),
+          onlyErrors: Boolean(values.errors),
+          clear: Boolean(values.clear),
+          ...(numbers.limit !== undefined ? { limit: numbers.limit } : {}),
+        },
+      };
     }
 
     case "viewport": {
-      const nums = args.filter((a) => !a.startsWith("-"));
-      if (nums.length < 2) throw new Error("Usage: desk viewport <w> <h> [--mobile] [--dpr N]");
-      let dpr: number | undefined;
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === "--dpr" && args[i + 1]) dpr = Number(args[++i]);
+      const { values, numbers, positionals } = parseCommandFlags("viewport", args, {
+        ...pageCommonOpts,
+        mobile: "boolean",
+        dpr: "number",
+      });
+      const width = Number(positionals[0]);
+      const height = Number(positionals[1]);
+      if (
+        positionals.length !== 2 ||
+        positionals[0].trim() === "" ||
+        positionals[1].trim() === "" ||
+        !Number.isFinite(width) ||
+        !Number.isFinite(height) ||
+        width <= 0 ||
+        height <= 0
+      ) {
+        throw new Error("Usage: desk viewport <w> <h> [--mobile] [--dpr N] [--allow-foreign]");
       }
-      method = "page.viewport";
-      params = {
-        ...base,
-        width: Number(nums[0]),
-        height: Number(nums[1]),
-        mobile: args.includes("--mobile"),
-        ...(dpr ? { deviceScaleFactor: dpr } : {}),
+      return {
+        json: parsed.json,
+        method: "page.viewport",
+        params: {
+          ...withPageCommon(values),
+          width,
+          height,
+          mobile: Boolean(values.mobile),
+          ...(numbers.dpr !== undefined ? { deviceScaleFactor: numbers.dpr } : {}),
+        },
       };
-      break;
     }
 
     case "tabs": {
-      method = "tab.list";
-      params = { ...base, all: args.includes("--all") };
-      break;
+      const { values } = parseCommandFlags("tabs", args, { all: "boolean" }, { allowPositionals: false });
+      return { json: parsed.json, method: "tab.list", params: { ...base, all: Boolean(values.all) } };
     }
 
     case "tab": {
       const sub = args[0];
+      const subArgs = args.slice(1);
       if (!sub || sub === "list") {
-        method = "tab.list";
-        params = { ...base, all: args.includes("--all") };
-      } else if (sub === "new") {
-        method = "tab.new";
-        params = { ...base, ...(args[1] ? { url: args[1] } : {}) };
-      } else if (sub === "use") {
-        if (!args[1]) throw new Error("Usage: desk tab use <tabId> [--claim]");
-        method = "tab.use";
-        params = { ...base, tabId: args[1], claim: args.includes("--claim"), allowForeign: args.includes("--force") };
-      } else if (sub === "close") {
-        method = "tab.close";
-        params = { ...base, ...(args[1] && !args[1].startsWith("-") ? { tabId: args[1] } : {}), force: args.includes("--force") };
-      } else {
-        throw new Error(`Unknown tab subcommand: ${sub}`);
+        const { values } = parseCommandFlags(
+          "tab list",
+          sub ? subArgs : [],
+          { all: "boolean" },
+          { allowPositionals: false },
+        );
+        return { json: parsed.json, method: "tab.list", params: { ...base, all: Boolean(values.all) } };
       }
-      break;
+      if (sub === "new") {
+        const { positionals } = parseCommandFlags("tab new", subArgs, {});
+        if (positionals.length > 1) {
+          throw new Error("Usage: desk tab new [url]");
+        }
+        return {
+          json: parsed.json,
+          method: "tab.new",
+          params: { ...base, ...(positionals[0] ? { url: positionals[0] } : {}) },
+        };
+      }
+      if (sub === "use") {
+        const { values, positionals } = parseCommandFlags("tab use", subArgs, {
+          claim: "boolean",
+          force: "boolean",
+          "allow-foreign": "boolean",
+        });
+        if (positionals.length !== 1 || positionals[0].trim() === "") {
+          throw new Error("Usage: desk tab use <tabId> [--claim] [--allow-foreign|--force]");
+        }
+        return {
+          json: parsed.json,
+          method: "tab.use",
+          params: {
+            ...base,
+            tabId: positionals[0],
+            claim: Boolean(values.claim),
+            allowForeign: Boolean(values["allow-foreign"] || values.force),
+          },
+        };
+      }
+      if (sub === "close") {
+        const { values, positionals } = parseCommandFlags("tab close", subArgs, {
+          force: "boolean",
+        });
+        if (positionals.length > 1) {
+          throw new Error("Usage: desk tab close [tabId] [--force]");
+        }
+        if (positionals.length === 1 && positionals[0].trim() === "") {
+          throw new Error("Empty tabId passed to 'desk tab close'; omit tabId to close the active tab");
+        }
+        return {
+          json: parsed.json,
+          method: "tab.close",
+          params: {
+            ...base,
+            ...(positionals.length === 1 ? { tabId: positionals[0] } : {}),
+            force: Boolean(values.force),
+          },
+        };
+      }
+      throw new Error(`Unknown tab subcommand: ${sub}`);
     }
 
     case "wins":
     case "windows": {
-      const out = await parseDesktopCommand(["list", ...args], base, parsed.winId);
-      method = out.method;
-      params = out.params;
-      break;
+      const out = await parseDesktopCommand(["list", ...args], base, parsed.winId, {
+        readStdin: readStdinFn,
+        isTTY,
+      });
+      return { json: parsed.json, method: out.method, params: out.params };
     }
 
     case "win":
     case "desktop": {
-      const out = await parseDesktopCommand(args, base, parsed.winId);
-      method = out.method;
-      params = out.params;
-      break;
+      const out = await parseDesktopCommand(args, base, parsed.winId, {
+        readStdin: readStdinFn,
+        isTTY,
+      });
+      return { json: parsed.json, method: out.method, params: out.params };
     }
 
     case "clip":
     case "clipboard": {
-      const out = await parseClipArgs(args, base);
-      method = out.method;
-      params = out.params;
-      break;
+      const out = await parseClipArgs(args, base, { readStdin: readStdinFn, isTTY });
+      return { json: parsed.json, method: out.method, params: out.params };
     }
 
     case "spaces": {
-      method = "space.list";
-      break;
+      parseCommandFlags("spaces", args, {}, { allowPositionals: false });
+      return { json: parsed.json, method: "space.list", params: { ...base } };
     }
 
     case "space": {
-      if (args[0] === "close") {
-        method = "space.close";
+      const sub = args[0];
+      const subArgs = args.slice(1);
+      if (!sub || sub === "list") {
+        parseCommandFlags("space list", sub ? subArgs : [], {}, { allowPositionals: false });
+        return { json: parsed.json, method: "space.list", params: { ...base } };
+      }
+      if (sub === "close") {
+        const { positionals } = parseCommandFlags("space close", subArgs, {});
+        if (positionals.length > 1) {
+          throw new Error("Usage: desk space close [name]");
+        }
+        if (positionals.length === 1 && positionals[0].trim() === "") {
+          throw new Error("Empty Space name passed to 'desk space close'; omit name to close the current Space");
+        }
         const spaceBase = { ...base };
         if (!parsed.modeExplicit) {
           delete spaceBase.mode;
         }
-        params = { ...spaceBase, ...(args[1] ? { space: args[1] } : {}) };
-      } else {
-        method = "space.list";
+        return {
+          json: parsed.json,
+          method: "space.close",
+          params: { ...spaceBase, ...(positionals.length === 1 ? { space: positionals[0] } : {}) },
+        };
       }
-      break;
+      throw new Error(`Unknown space subcommand: ${sub}`);
     }
 
     case "run": {
-      let code = "";
-      let timeoutMs: number | undefined;
-      const codeIdx = args.indexOf("--code");
-      const timeoutIdx = args.indexOf("--timeout");
-      if (timeoutIdx >= 0 && args[timeoutIdx + 1]) {
-        timeoutMs = Number(args[timeoutIdx + 1]);
+      if (parsed.tabId || parsed.winId) {
+        throw new Error(
+          "'desk run' does not accept global -t/--tab or -w/--win; pass { tabId } or { winId } directly to page.* / desktop.* calls inside the script",
+        );
       }
-      if (codeIdx >= 0 && args[codeIdx + 1]) {
-        code = args[codeIdx + 1];
-      } else if (args.includes("--stdin") || args.length === 0 || (args.length === 2 && timeoutIdx === 0)) {
-        code = await readStdin();
+      const { values, numbers, positionals } = parseCommandFlags("run", args, {
+        code: "string",
+        stdin: "boolean",
+        timeout: "number",
+      });
+      const hasCode = typeof values.code === "string";
+      const useStdin = Boolean(values.stdin);
+      if (
+        positionals.length > 1 ||
+        (hasCode && (useStdin || positionals.length > 0)) ||
+        (useStdin && positionals.length > 0)
+      ) {
+        throw new Error('Usage: desk run [file.js | --code "..." | --stdin] [--timeout N]');
+      }
+      let code: string;
+      if (hasCode) {
+        code = values.code as string;
+      } else if (useStdin || positionals.length === 0) {
+        code = await readStdinFn();
       } else {
-        const fileArg = args.find((a, idx) => !a.startsWith("-") && idx !== timeoutIdx + 1);
-        if (fileArg) code = readFileSync(fileArg, "utf8");
-        else code = await readStdin();
+        code = readFileFn(positionals[0]);
       }
-      method = "script.run";
-      params = { ...base, code, ...(timeoutMs ? { timeoutMs } : {}) };
-      break;
+      return {
+        json: parsed.json,
+        method: "script.run",
+        params: {
+          ...base,
+          code,
+          ...(numbers.timeout !== undefined ? { timeoutMs: numbers.timeout } : {}),
+        },
+      };
     }
 
     case "notify": {
-      const pause = args.includes("--pause");
-      const msg = args.filter((a) => a !== "--pause").join(" ").trim();
+      const { values, positionals } = parseCommandFlags(
+        "notify",
+        args,
+        {
+          pause: "boolean",
+        },
+        { allowFreeTextDash: true },
+      );
+      const msg = positionals.join(" ").trim();
       if (!msg) throw new Error("Usage: desk notify <message> [--pause]");
-      method = "human.notify";
-      params = { ...base, message: msg, pause };
-      break;
+      return {
+        json: parsed.json,
+        method: "human.notify",
+        params: { ...base, message: msg, pause: Boolean(values.pause) },
+      };
     }
 
-    case "toggle":
-      method = "human.toggle";
-      break;
+    case "toggle": {
+      parseCommandFlags("toggle", args, {}, { allowPositionals: false });
+      return { json: parsed.json, method: "human.toggle", params: { ...base } };
+    }
 
-    case "pause":
-      method = "human.pause";
-      params = { ...base, ...(args.length > 0 ? { reason: args.join(" ") } : {}) };
-      break;
+    case "pause": {
+      const { positionals } = parseCommandFlags("pause", args, {}, { allowFreeTextDash: true });
+      const reason = positionals.join(" ");
+      return {
+        json: parsed.json,
+        method: "human.pause",
+        params: { ...base, ...(reason ? { reason } : {}) },
+      };
+    }
 
-    case "resume":
-      method = "human.resume";
-      break;
+    case "resume": {
+      parseCommandFlags("resume", args, {}, { allowPositionals: false });
+      return { json: parsed.json, method: "human.resume", params: { ...base } };
+    }
 
-    case "stop-browser":
-      method = "browser.stop";
-      break;
+    case "stop-browser": {
+      parseCommandFlags("stop-browser", args, {}, { allowPositionals: false });
+      return { json: parsed.json, method: "browser.stop", params: { ...base } };
+    }
 
     default:
       throw new Error(`Unknown command: ${cmd}. Run 'desk --help'.`);
   }
+}
 
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const parsed = await parseCliCommand(process.argv.slice(2));
+  if (parsed.help) {
+    printHelp();
+    return;
+  }
+
+  const { method, params } = parsed;
   const resp = await ensureDaemonAndCall(config.socketPath, method, params);
   if (!resp.ok) {
     if (parsed.json) {
@@ -1173,7 +1504,16 @@ async function main(): Promise<void> {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMainModule(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
   main().catch((err) => {
     console.error(`desk: ${errorMessage(err)}`);
     process.exit(1);

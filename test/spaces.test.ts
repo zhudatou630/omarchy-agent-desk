@@ -1,7 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { SpaceManager, UNOWNED_SPACE } from "../src/daemon/spaces.ts";
+import { MAX_TAB_REF_CACHE, SpaceManager, UNOWNED_SPACE } from "../src/daemon/spaces.ts";
 import { SpaceQueue } from "../src/daemon/queue.ts";
+import { DeskError } from "../src/shared/errors.ts";
 import { sleep } from "../src/shared/util.ts";
 
 describe("SpaceManager", () => {
@@ -21,7 +22,14 @@ describe("SpaceManager", () => {
     assert.equal(sm.listTabs("workspace", undefined, true).length, 3);
 
     // Space beta cannot switch to space alpha's tab unless allowForeign=true
-    assert.throws(() => sm.setActiveTab("workspace", "beta", t1.tabId), /belongs to space 'alpha'/);
+    assert.throws(
+      () => sm.setActiveTab("workspace", "beta", t1.tabId),
+      (e: unknown) => e instanceof DeskError && e.code === "TAB_OWNED_BY_OTHER_SPACE" && /belongs to space 'alpha'/.test(e.message),
+    );
+    assert.throws(
+      () => sm.setActiveTab("workspace", "beta", "t999"),
+      (e: unknown) => e instanceof DeskError && e.code === "TAB_NOT_FOUND",
+    );
     assert.equal(sm.getActiveTab("workspace", "beta")?.tabId, t2.tabId);
 
     // Snapshot refs store & resolve cleanly
@@ -100,6 +108,39 @@ describe("SpaceManager", () => {
     const later = Date.now() + 10_000;
     assert.deepEqual(sm.getIdleSpaces(5_000, later), [{ mode: "workspace", name: "A" }]);
     assert.deepEqual(sm.getIdleSpaces(60_000, later), []);
+  });
+
+  it("storeSnapshotRefs evicts stale refs once per-tab cache exceeds MAX_TAB_REF_CACHE (4096)", () => {
+    const sm = new SpaceManager();
+    const tab = sm.registerTarget("workspace", "spa", { targetId: "tgt-spa", url: "https://spa.test" });
+
+    // Populate MAX_TAB_REF_CACHE refs via allocateRef (simulating churn on a long-lived SPA)
+    const firstBatch = new Map<string, number>();
+    for (let i = 1; i <= MAX_TAB_REF_CACHE; i++) {
+      const ref = sm.allocateRef(tab.tabId, i);
+      firstBatch.set(ref, i);
+    }
+    sm.storeSnapshotRefs(tab.tabId, firstBatch);
+    assert.equal(sm.resolveRef(tab.tabId, "@e1"), 1);
+    assert.equal(sm.resolveRef(tab.tabId, `@e${MAX_TAB_REF_CACHE}`), MAX_TAB_REF_CACHE);
+
+    // Next snapshot keeps only 2 nodes (one existing, one brand-new) -> pushes size to 4097 -> evicts all stale refs
+    const keptExistingRef = sm.allocateRef(tab.tabId, 42);
+    const freshRef = sm.allocateRef(tab.tabId, 99_999);
+    const latest = new Map<string, number>([
+      [keptExistingRef, 42],
+      [freshRef, 99_999],
+    ]);
+    const snapId = sm.storeSnapshotRefs(tab.tabId, latest);
+    assert.equal(snapId, 2);
+    assert.equal(sm.resolveRef(tab.tabId, keptExistingRef), 42);
+    assert.equal(sm.resolveRef(tab.tabId, freshRef), 99_999);
+    assert.equal(sm.resolveRef(tab.tabId, "@e1"), undefined);
+    assert.equal(sm.resolveRef(tab.tabId, `@e${MAX_TAB_REF_CACHE}`), undefined);
+
+    // Evicted backendNodeId gets a brand-new monotonic ref if it reappears (never reuses @e1)
+    const reallocated = sm.allocateRef(tab.tabId, 1);
+    assert.equal(reallocated, `@e${MAX_TAB_REF_CACHE + 2}`);
   });
 });
 

@@ -61,6 +61,10 @@ const COMMON_TARGET_PROPS = {
     type: "string",
     description: "Optional tabId (e.g. 't1'). Defaults to the Space's active tab.",
   },
+  allowForeign: {
+    type: "boolean",
+    description: "Allow per-call access to a user ('human') tab or a tab owned by another Space without claiming ownership.",
+  },
 };
 
 export const MCP_TOOLS: McpToolDef[] = [
@@ -102,6 +106,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         tabId: { type: "string" },
         claim: { type: "boolean", description: "Claim a human-opened tab into this Space." },
+        allowForeign: COMMON_TARGET_PROPS.allowForeign,
         mode: COMMON_TARGET_PROPS.mode,
         space: COMMON_TARGET_PROPS.space,
       },

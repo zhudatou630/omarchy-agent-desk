@@ -5,6 +5,7 @@ Reads a single JSON command from stdin and writes a single JSON response to stdo
 """
 import json
 import math
+import os
 import sys
 import time
 import warnings
@@ -14,6 +15,10 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 import gi
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, Gio, GLib
+
+_RULES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "atspi-rules.json")
+with open(_RULES_PATH, "r", encoding="utf-8") as _rules_file:
+    _ATSPI_RULES = json.load(_rules_file)
 
 AUX_OVERLAY_ROLES = {
     "menu",
@@ -32,21 +37,10 @@ PRIMARY_EXCLUDED_POPUP_ROLES = {
     "notification",
 }
 
-NOISE_ACTION_PREFIXES = (
-    "clipboard.",
-    "selection.",
-    "window.",
-    "misc.",
-)
-
-NOISE_ACTIONS_EXACT = {
-    "link.copy",
-    "menu.popup",
-    "text.clear",
-    "listitem.scroll-to",
-    "default.activate",
-    "set focus",
-}
+NOISE_ACTION_PREFIXES = tuple(s.lower() for s in _ATSPI_RULES["noiseActionPrefixes"])
+NOISE_ACTIONS_EXACT = {s.lower() for s in _ATSPI_RULES["noiseActionsExact"]}
+VIRTUALIZED_ITEM_ROLES = set(_ATSPI_RULES["virtualizedItemRoles"])
+NAME_SYNTHESIS_ROLES = set(_ATSPI_RULES["nameSynthesisRoles"])
 
 CLICK_PRIORITY = [
     "click",
@@ -93,14 +87,6 @@ SELECTABLE_ROLES = {
     "table cell",
     "option",
     "menu item",
-}
-
-VIRTUALIZED_ITEM_ROLES = {
-    "list item",
-    "tree item",
-    "table row",
-    "table cell",
-    "option",
 }
 
 NUMERIC_VALUE_ROLES = {
@@ -162,22 +148,33 @@ def set_a11y_is_enabled(session_bus, enabled=True):
         return False
 
 
-def get_states(acc):
+def get_states(acc, strict=False):
     out = []
     try:
         ss = acc.get_state_set()
-        if ss:
-            for st in ss.get_states():
-                out.append(st.value_nick)
+        if ss is None:
+            if strict:
+                raise RuntimeError("AT-SPI get_state_set returned None")
+            return out
+        for st in ss.get_states():
+            out.append(st.value_nick)
     except Exception:
-        pass
+        if strict:
+            raise
     return out
 
 
-def get_interfaces(acc):
+def get_interfaces(acc, strict=False):
     try:
-        return list(acc.get_interfaces() or [])
+        raw = acc.get_interfaces()
+        if raw is None:
+            if strict:
+                raise RuntimeError("AT-SPI get_interfaces returned None")
+            return []
+        return list(raw)
     except Exception:
+        if strict:
+            raise
         return []
 
 
@@ -229,28 +226,39 @@ def get_bounds(acc, ifcs=None):
         return None
 
 
-def get_text_with_trunc(acc, role, ifcs=None, max_chars=4000):
+def get_text_with_trunc(acc, role, ifcs=None, max_chars=4000, strict=False):
     """Returns (text_or_none, was_truncated)."""
     if ifcs is None:
-        ifcs = get_interfaces(acc)
+        ifcs = get_interfaces(acc, strict=strict)
     if "Text" not in ifcs:
         return (None, False)
     try:
         cnt = Atspi.Text.get_character_count(acc)
-        if cnt <= 0:
+        if cnt < 0:
+            if strict:
+                raise RuntimeError(f"AT-SPI get_character_count returned {cnt}")
+            return ("", False)
+        if cnt == 0:
             return ("", False)
         if role == "password text":
             return ("***", False)
         truncated = cnt > max_chars
         read_len = min(cnt, max_chars)
-        return (Atspi.Text.get_text(acc, 0, read_len) or "", truncated)
+        raw_txt = Atspi.Text.get_text(acc, 0, read_len)
+        if raw_txt is None:
+            if strict:
+                raise RuntimeError("AT-SPI get_text returned None")
+            return ("", truncated)
+        return (raw_txt, truncated)
     except Exception:
+        if strict:
+            raise
         return (None, False)
 
 
-def get_value_info(acc, ifcs=None):
+def get_value_info(acc, ifcs=None, strict=False):
     if ifcs is None:
-        ifcs = get_interfaces(acc)
+        ifcs = get_interfaces(acc, strict=strict)
     if "Value" not in ifcs:
         return None
     try:
@@ -258,9 +266,13 @@ def get_value_info(acc, ifcs=None):
         mn = float(Atspi.Value.get_minimum_value(acc))
         mx = float(Atspi.Value.get_maximum_value(acc))
         if not (math.isfinite(cur) and math.isfinite(mn) and math.isfinite(mx)):
+            if strict:
+                raise RuntimeError("AT-SPI Value returned non-finite number")
             return None
         return {"current": cur, "min": mn, "max": mx}
     except Exception:
+        if strict:
+            raise
         return None
 
 
@@ -273,11 +285,17 @@ def get_path(acc):
     return getattr(acc, "path", "") or ""
 
 
-def safe_str(fn, default=""):
+def safe_str(fn, default="", strict=False):
     try:
         val = fn()
-        return val if isinstance(val, str) else default
+        if isinstance(val, str):
+            return val
+        if strict:
+            raise RuntimeError(f"Expected str from AT-SPI getter, got {type(val).__name__}")
+        return default
     except Exception:
+        if strict:
+            raise
         return default
 
 
@@ -288,7 +306,7 @@ def compute_identity_name(acc, max_depth=4):
     """
     direct = norm_ws(safe_str(acc.get_name))
     if direct:
-        return direct[:160]
+        return direct[:160].strip()
 
     parts = []
 
@@ -333,7 +351,7 @@ def compute_identity_name(acc, max_depth=4):
             continue
         walk(ch, 1)
 
-    return " ".join(parts).strip()[:160]
+    return " ".join(parts).strip()[:160].strip()
 
 
 def enumerate_desktop_apps():
@@ -498,24 +516,48 @@ def score_win_frame_features(win, frame_info, multi_window=False):
 
 def collect_live_frames(candidates):
     frames = []
+    complete = True
     for entry in candidates:
         app = entry["app"]
         toolkit = safe_str(app.get_toolkit_name)
         try:
             n = app.get_child_count()
         except Exception:
+            complete = False
             continue
+        if n < 0:
+            complete = False
+            continue
+        if n > 48:
+            complete = False
         for i in range(min(n, 48)):
             try:
                 ch = app.get_child_at_index(i)
             except Exception:
+                complete = False
                 continue
             if not ch:
+                complete = False
                 continue
-            sts = set(get_states(ch))
+            try:
+                sts = set(get_states(ch, strict=True))
+            except Exception:
+                complete = False
+                continue
             if "defunct" in sts:
+                complete = False
                 continue
             ifcs = get_interfaces(ch)
+            try:
+                role = safe_str(ch.get_role_name, strict=True)
+            except Exception:
+                complete = False
+                role = ""
+            try:
+                name = safe_str(ch.get_name, strict=True)
+            except Exception:
+                complete = False
+                name = ""
             frames.append({
                 "acc": ch,
                 "app": app,
@@ -523,12 +565,12 @@ def collect_live_frames(candidates):
                 "toolkit": toolkit,
                 "busName": get_bus_name(ch) or entry["busName"],
                 "path": get_path(ch),
-                "role": safe_str(ch.get_role_name),
-                "name": safe_str(ch.get_name),
+                "role": role,
+                "name": name,
                 "states": sts,
                 "bounds": get_bounds(ch, ifcs),
             })
-    return frames
+    return frames, complete
 
 
 def match_target_frame_from_list(target, siblings, frames):
@@ -660,19 +702,32 @@ def match_target_frame_from_list(target, siblings, frames):
     return ({"primary": primary, "aux": aux}, None, None)
 
 
-def resolve_window_frames(session_bus, target, siblings, other_managed_pids, allow_retry=True):
+def resolve_window_frames(
+    session_bus,
+    target,
+    siblings,
+    other_managed_pids,
+    allow_retry=True,
+    prefetched_entries=None,
+):
     did_enable = False
     deadline = time.monotonic() + (0.85 if allow_retry else 0.0)
     last_code = "ATSPI_UNAVAILABLE"
     last_msg = None
+    first_pass = True
 
     while True:
-        entries = enumerate_desktop_apps()
+        if first_pass and prefetched_entries is not None:
+            entries = prefetched_entries
+        else:
+            entries = enumerate_desktop_apps()
+        first_pass = False
         cands = find_candidate_apps(entries, target, other_managed_pids)
-        frames = collect_live_frames(cands) if cands else []
+        frames, frames_complete = collect_live_frames(cands) if cands else ([], True)
         if frames:
             resolved, err_code, err_msg = match_target_frame_from_list(target, siblings, frames)
             if resolved is not None:
+                resolved["framesComplete"] = frames_complete
                 return (resolved, None, None)
             last_code = err_code or "ATSPI_UNAVAILABLE"
             last_msg = err_msg
@@ -682,9 +737,9 @@ def resolve_window_frames(session_bus, target, siblings, other_managed_pids, all
         if not did_enable:
             did_enable = True
             if not get_a11y_is_enabled(session_bus):
-                set_a11y_is_enabled(session_bus, True)
-                time.sleep(0.15)
-                continue
+                if set_a11y_is_enabled(session_bus, True):
+                    time.sleep(0.15)
+                    continue
 
         if time.monotonic() >= deadline:
             break
@@ -718,6 +773,13 @@ def serialize_subtree(acc, max_depth=24, max_raw_nodes=2500, max_text_chars=4000
         state["count"] += 1
         role = norm_ws(safe_str(node.get_role_name)) or "unknown"
         name = safe_str(node.get_name)
+        identity_name = None
+        if role in VIRTUALIZED_ITEM_ROLES:
+            # Always emit canonical Python-computed identity (even empty string) so TS and Python
+            # never diverge on UTF-16 vs Unicode codepoint truncation or empty-name fallback.
+            identity_name = compute_identity_name(node)
+        elif not norm_ws(name) and role in NAME_SYNTHESIS_ROLES:
+            identity_name = compute_identity_name(node)
         desc = safe_str(node.get_description)
         ifcs = get_interfaces(node)
         actions = get_semantic_actions(node, ifcs)
@@ -763,6 +825,8 @@ def serialize_subtree(acc, max_depth=24, max_raw_nodes=2500, max_text_chars=4000
             "actions": actions,
             "children": children,
         }
+        if identity_name is not None:
+            out["identityName"] = identity_name
         if text_val is not None:
             out["text"] = text_val
         if val_info is not None:
@@ -989,7 +1053,8 @@ def validate_live_node(resolved, node_spec):
         )
 
     if node_spec.get("checkName"):
-        expected_name = norm_ws(node_spec.get("expectedName") or "")[:160]
+        raw_expected = node_spec.get("expectedName")
+        expected_name = raw_expected if isinstance(raw_expected, str) else ""
         actual_name = compute_identity_name(acc)
         if actual_name != expected_name:
             return (
@@ -1393,50 +1458,86 @@ def search_tree_match(roots, role_needle, text_needle):
 
     def walk(node, depth, is_root=False):
         if not node:
+            state["complete"] = False
             return None
         if depth > 26 or len(visited) >= 2500:
             state["complete"] = False
             return None
-        key = (get_bus_name(node), get_path(node))
+        b = get_bus_name(node)
+        p = get_path(node)
+        if not b or not p:
+            state["complete"] = False
+            key = ("obj", id(node))
+        else:
+            key = (b, p)
         if key in visited:
             return None
         visited.add(key)
 
         try:
-            sts = set(get_states(node))
+            sts = set(get_states(node, strict=True))
         except Exception:
             state["complete"] = False
             return None
 
         if "defunct" in sts:
+            # libatspi can return DEFUNCT on D-Bus failure instead of raising; never treat a
+            # defunct node encountered during an active traversal as an exhaustive negative scan.
+            state["complete"] = False
             return None
         if not is_root and "showing" not in sts:
             return None
         if is_root and "showing" not in sts and "visible" not in sts:
             return None
 
-        role = norm_ws(safe_str(node.get_role_name))
-        name = safe_str(node.get_name)
-        role_ok = (not role_needle) or (role.lower() == role_needle)
+        role_readable = True
+        try:
+            role = norm_ws(safe_str(node.get_role_name, strict=True))
+        except Exception:
+            state["complete"] = False
+            role = ""
+            role_readable = False
 
-        text_ok = True
-        if text_needle:
-            hay_parts = [name]
-            if role != "password text":
-                ifcs = get_interfaces(node)
-                tval, t_trunc = get_text_with_trunc(node, role, ifcs, max_chars=32_768)
-                if t_trunc:
-                    state["complete"] = False
-                if tval:
-                    hay_parts.append(tval)
-                vinfo = get_value_info(node, ifcs)
-                if vinfo is not None:
-                    hay_parts.append(str(vinfo["current"]))
-            hay = " ".join(p for p in hay_parts if p).lower()
-            text_ok = text_needle in hay
+        try:
+            name = safe_str(node.get_name, strict=True)
+        except Exception:
+            state["complete"] = False
+            name = ""
 
-        if role_ok and text_ok:
-            return {"role": role, "name": name[:160]}
+        if role_readable:
+            role_ok = (not role_needle) or (role.lower() == role_needle)
+
+            text_ok = True
+            if text_needle:
+                hay_parts = [name]
+                if role != "password text":
+                    ifcs = None
+                    try:
+                        ifcs = get_interfaces(node, strict=True)
+                    except Exception:
+                        state["complete"] = False
+                    if ifcs is not None:
+                        try:
+                            tval, t_trunc = get_text_with_trunc(
+                                node, role, ifcs, max_chars=32_768, strict=True
+                            )
+                            if t_trunc:
+                                state["complete"] = False
+                            if tval:
+                                hay_parts.append(tval)
+                        except Exception:
+                            state["complete"] = False
+                        try:
+                            vinfo = get_value_info(node, ifcs, strict=True)
+                            if vinfo is not None:
+                                hay_parts.append(str(vinfo["current"]))
+                        except Exception:
+                            state["complete"] = False
+                hay = " ".join(p for p in hay_parts if p).lower()
+                text_ok = text_needle in hay
+
+            if role_ok and text_ok:
+                return {"role": role, "name": name[:160]}
 
         try:
             total_ch = node.get_child_count()
@@ -1444,6 +1545,9 @@ def search_tree_match(roots, role_needle, text_needle):
             state["complete"] = False
             return None
 
+        if total_ch < 0:
+            state["complete"] = False
+            return None
         if total_ch > 250:
             state["complete"] = False
         n = min(total_ch, 250)
@@ -1452,6 +1556,9 @@ def search_tree_match(roots, role_needle, text_needle):
             try:
                 ch = node.get_child_at_index(i)
             except Exception:
+                state["complete"] = False
+                continue
+            if ch is None:
                 state["complete"] = False
                 continue
             hit = walk(ch, depth + 1, False)
@@ -1471,9 +1578,15 @@ def handle_wait_query(session_bus, req):
     text_needle = (req.get("text") or "").strip().lower()
     siblings_map = req.get("siblingsByWinId") or {}
     other_pids = req.get("otherManagedPids") or []
-    results = []
+    candidates = req.get("candidates") or []
 
-    for cand in req.get("candidates") or []:
+    results = []
+    if not candidates:
+        return {"ok": True, "results": results}
+
+    # Enumerate desktop apps once per wait_query call and share across all candidate windows.
+    entries = enumerate_desktop_apps()
+    for cand in candidates:
         wid = cand.get("winId")
         try:
             resolved, _err_code, _err_msg = resolve_window_frames(
@@ -1482,15 +1595,17 @@ def handle_wait_query(session_bus, req):
                 siblings_map.get(wid) or [],
                 other_pids,
                 allow_retry=False,
+                prefetched_entries=entries,
             )
             if not resolved:
                 results.append({"winId": wid, "status": "unavailable"})
                 continue
             roots = [resolved["primary"]["acc"]] + [a["acc"] for a in resolved["aux"]]
             hit, complete = search_tree_match(roots, role_needle, text_needle)
+            frames_complete = resolved.get("framesComplete", True) is True
             if hit is not None:
                 results.append({"winId": wid, "status": "matched", "matched": hit})
-            elif complete:
+            elif complete and frames_complete:
                 results.append({"winId": wid, "status": "not_matched"})
             else:
                 results.append({"winId": wid, "status": "incomplete"})

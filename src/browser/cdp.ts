@@ -30,15 +30,11 @@ export class CdpClient {
   private listeners = new Set<CdpEventListener>();
   private targetToSession = new Map<string, string>();
   private sessionToTarget = new Map<string, string>();
+  private attaching = new Map<string, Promise<string>>();
   private closeListeners = new Set<() => void>();
-  private wsUrl = "";
 
   get isConnected(): boolean {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
-  }
-
-  get url(): string {
-    return this.wsUrl;
   }
 
   onEvent(listener: CdpEventListener): () => void {
@@ -55,7 +51,6 @@ export class CdpClient {
     if (this.ws) {
       this.close();
     }
-    this.wsUrl = wsUrl;
 
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(wsUrl);
@@ -97,6 +92,7 @@ export class CdpClient {
           this.ws = null;
           this.targetToSession.clear();
           this.sessionToTarget.clear();
+          this.attaching.clear();
           this.rejectAllPending(new Error("CDP WebSocket closed"));
           for (const cb of this.closeListeners) {
             try {
@@ -115,6 +111,7 @@ export class CdpClient {
     this.ws = null;
     this.targetToSession.clear();
     this.sessionToTarget.clear();
+    this.attaching.clear();
     this.rejectAllPending(new Error("CDP client closed"));
     if (ws) {
       try {
@@ -171,6 +168,7 @@ export class CdpClient {
 
   async closeTarget(targetId: string): Promise<boolean> {
     const res = await this.send<{ success: boolean }>("Target.closeTarget", { targetId });
+    this.attaching.delete(targetId);
     const sessionId = this.targetToSession.get(targetId);
     if (sessionId) {
       this.targetToSession.delete(targetId);
@@ -180,39 +178,57 @@ export class CdpClient {
   }
 
   async attachTarget(targetId: string): Promise<string> {
+    const inflight = this.attaching.get(targetId);
+    if (inflight) return await inflight;
+
     const existing = this.targetToSession.get(targetId);
     if (existing) return existing;
 
-    const res = await this.send<{ sessionId: string }>("Target.attachToTarget", {
-      targetId,
-      flatten: true,
-    });
-    const sessionId = res.sessionId;
-    this.targetToSession.set(targetId, sessionId);
-    this.sessionToTarget.set(sessionId, targetId);
+    const task = (async () => {
+      const res = await this.send<{ sessionId: string }>("Target.attachToTarget", {
+        targetId,
+        flatten: true,
+      });
+      const sessionId = res.sessionId;
+      this.targetToSession.set(targetId, sessionId);
+      this.sessionToTarget.set(sessionId, targetId);
 
-    // Enable essential domains for this tab session
-    await Promise.allSettled([
-      this.send("Page.enable", {}, sessionId, 5000),
-      this.send("DOM.enable", {}, sessionId, 5000),
-      this.send("Runtime.enable", {}, sessionId, 5000),
-      this.send("Accessibility.enable", {}, sessionId, 5000),
-      this.send("Network.enable", {}, sessionId, 5000),
-      this.send("Log.enable", {}, sessionId, 5000),
-      // Critical on Wayland/Hyprland hidden special workspaces so CDP mouse/keyboard events
-      // are delivered without stealing OS focus.
-      this.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId, 5000),
-    ]);
+      // Enable essential domains for this tab session
+      await Promise.allSettled([
+        this.send("Page.enable", {}, sessionId, 5000),
+        this.send("DOM.enable", {}, sessionId, 5000),
+        this.send("Runtime.enable", {}, sessionId, 5000),
+        this.send("Accessibility.enable", {}, sessionId, 5000),
+        this.send("Network.enable", {}, sessionId, 5000),
+        this.send("Log.enable", {}, sessionId, 5000),
+        // Critical on Wayland/Hyprland hidden special workspaces so CDP mouse/keyboard events
+        // are delivered without stealing OS focus.
+        this.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId, 5000),
+      ]);
 
-    return sessionId;
+      if (
+        !this.isConnected ||
+        this.targetToSession.get(targetId) !== sessionId ||
+        this.sessionToTarget.get(sessionId) !== targetId
+      ) {
+        throw new Error(`Target '${targetId}' detached or disconnected during attach`);
+      }
+
+      return sessionId;
+    })();
+
+    this.attaching.set(targetId, task);
+    try {
+      return await task;
+    } finally {
+      if (this.attaching.get(targetId) === task) {
+        this.attaching.delete(targetId);
+      }
+    }
   }
 
   getTargetIdForSession(sessionId: string): string | undefined {
     return this.sessionToTarget.get(sessionId);
-  }
-
-  getSessionIdForTarget(targetId: string): string | undefined {
-    return this.targetToSession.get(targetId);
   }
 
   private handleMessage(raw: string): void {
@@ -249,11 +265,15 @@ export class CdpClient {
         if (detachedSession) {
           const tid = this.sessionToTarget.get(detachedSession);
           this.sessionToTarget.delete(detachedSession);
-          if (tid) this.targetToSession.delete(tid);
+          if (tid) {
+            this.targetToSession.delete(tid);
+            this.attaching.delete(tid);
+          }
         }
         if (detachedTarget) {
           const sid = this.targetToSession.get(detachedTarget);
           this.targetToSession.delete(detachedTarget);
+          this.attaching.delete(detachedTarget);
           if (sid) this.sessionToTarget.delete(sid);
         }
       } else if (msg.method === "Target.targetDestroyed") {
@@ -261,6 +281,7 @@ export class CdpClient {
         if (tid) {
           const sid = this.targetToSession.get(tid);
           this.targetToSession.delete(tid);
+          this.attaching.delete(tid);
           if (sid) this.sessionToTarget.delete(sid);
         }
       }

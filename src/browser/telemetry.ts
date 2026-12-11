@@ -6,9 +6,45 @@ const MAX_ENTRIES_PER_TAB = 200;
 export class TelemetryStore {
   private byTarget = new Map<string, TelemetryEntry[]>();
   private inflightUrls = new Map<string, string>();
+  private targetsByClient = new WeakMap<CdpClient, Set<string>>();
 
   attachClient(cdp: CdpClient): () => void {
-    return cdp.onEvent((event) => this.handleEvent(cdp, event));
+    const offEvent = cdp.onEvent((event) => this.handleEvent(cdp, event));
+    const offClose = cdp.onClose(() => this.clearClient(cdp));
+    return () => {
+      offEvent();
+      offClose();
+      this.clearClient(cdp);
+    };
+  }
+
+  private trackTarget(cdp: CdpClient, targetId: string): void {
+    let targets = this.targetsByClient.get(cdp);
+    if (!targets) {
+      targets = new Set();
+      this.targetsByClient.set(cdp, targets);
+    }
+    targets.add(targetId);
+  }
+
+  private clearInflightForTarget(targetId: string): void {
+    const prefix = `${targetId}:`;
+    for (const key of [...this.inflightUrls.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.inflightUrls.delete(key);
+      }
+    }
+  }
+
+  clearClient(cdp: CdpClient): void {
+    const targets = this.targetsByClient.get(cdp);
+    if (!targets) return;
+    for (const targetId of targets) {
+      this.byTarget.delete(targetId);
+      this.clearInflightForTarget(targetId);
+    }
+    targets.clear();
+    this.targetsByClient.delete(cdp);
   }
 
   private push(targetId: string, entry: TelemetryEntry): void {
@@ -26,13 +62,18 @@ export class TelemetryStore {
   private handleEvent(cdp: CdpClient, event: CdpEvent): void {
     if (event.method === "Target.targetDestroyed") {
       const tid = typeof event.params.targetId === "string" ? event.params.targetId : undefined;
-      if (tid) this.byTarget.delete(tid);
+      if (tid) {
+        this.byTarget.delete(tid);
+        this.clearInflightForTarget(tid);
+        this.targetsByClient.get(cdp)?.delete(tid);
+      }
       return;
     }
 
     if (!event.sessionId) return;
     const targetId = cdp.getTargetIdForSession(event.sessionId);
     if (!targetId) return;
+    this.trackTarget(cdp, targetId);
 
     const now = Date.now();
 
@@ -120,6 +161,7 @@ export class TelemetryStore {
       );
     }
     const limit = opts.limit ?? 50;
+    if (limit <= 0) return [];
     return filtered.slice(-limit);
   }
 

@@ -11,9 +11,14 @@
     "daemon": "node src/daemon/server.ts",
     "cli": "node src/cli/desk.ts",
     "test": "node --test test/*.test.ts",
-    "check": "npx --no-install tsc --noEmit || node --test test/*.test.ts"
+    "typecheck": "npx --no-install tsc -p tsconfig.json --noEmit",
+    "check": "npm run typecheck && npm test"
   },
   "engines": {
     "node": ">=24.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0"
   }
 }

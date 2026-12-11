@@ -1,7 +1,10 @@
 import type { CdpClient, CdpTargetInfo } from "../browser/cdp.ts";
+import { DeskError } from "../shared/errors.ts";
 import type { BrowserMode, TabInfo } from "../shared/protocol.ts";
 
-interface ManagedTab {
+export const MAX_TAB_REF_CACHE = 4096;
+
+export interface ManagedTab {
   tabId: string;
   targetId: string;
   mode: BrowserMode;
@@ -220,10 +223,11 @@ export class SpaceManager {
   setActiveTab(mode: BrowserMode, space: string, tabId: string, allowForeign = false): ManagedTab {
     const tab = this.tabsById.get(tabId);
     if (!tab || tab.mode !== mode) {
-      throw new Error(`Tab '${tabId}' not found in mode '${mode}'`);
+      throw new DeskError("TAB_NOT_FOUND", `Tab '${tabId}' not found in mode '${mode}'`);
     }
     if (!allowForeign && tab.space !== space && tab.space !== UNOWNED_SPACE) {
-      throw new Error(
+      throw new DeskError(
+        "TAB_OWNED_BY_OTHER_SPACE",
         `Tab '${tabId}' belongs to space '${tab.space}', not '${space}'. Pass allowForeign=true or specify space='${tab.space}'.`,
       );
     }
@@ -234,7 +238,7 @@ export class SpaceManager {
 
   claimTabForSpace(tabId: string, space: string, setActive = true): ManagedTab {
     const tab = this.tabsById.get(tabId);
-    if (!tab) throw new Error(`Tab '${tabId}' not found`);
+    if (!tab) throw new DeskError("TAB_NOT_FOUND", `Tab '${tabId}' not found`);
     const prevSpace = tab.space;
     tab.space = space;
     // The previous owner must not keep driving this tab through its activeTabId.
@@ -318,7 +322,7 @@ export class SpaceManager {
    */
   allocateRef(tabId: string, backendNodeId: number): string {
     const tab = this.tabsById.get(tabId);
-    if (!tab) throw new Error(`Tab '${tabId}' not found`);
+    if (!tab) throw new DeskError("TAB_NOT_FOUND", `Tab '${tabId}' not found`);
     const existing = tab.backendToRef.get(backendNodeId);
     if (existing) return existing;
     const ref = `@e${tab.nextRefNum++}`;
@@ -329,11 +333,30 @@ export class SpaceManager {
 
   storeSnapshotRefs(tabId: string, refs: Map<string, number>): number {
     const tab = this.tabsById.get(tabId);
-    if (!tab) throw new Error(`Tab '${tabId}' not found`);
+    if (!tab) throw new DeskError("TAB_NOT_FOUND", `Tab '${tabId}' not found`);
     tab.snapshotId += 1;
     for (const [ref, backendNodeId] of refs.entries()) {
-      tab.refs.set(ref, backendNodeId);
-      tab.backendToRef.set(backendNodeId, ref);
+      const prevBackend = tab.refs.get(ref);
+      if (prevBackend !== backendNodeId) {
+        if (prevBackend !== undefined && tab.backendToRef.get(prevBackend) === ref) {
+          tab.backendToRef.delete(prevBackend);
+        }
+        tab.refs.set(ref, backendNodeId);
+      }
+      if (tab.backendToRef.get(backendNodeId) !== ref) {
+        tab.backendToRef.set(backendNodeId, ref);
+      }
+    }
+    // Bound per-tab ref cache growth on long-lived SPAs with churning DOM nodes.
+    if (tab.refs.size > MAX_TAB_REF_CACHE) {
+      for (const [ref, backendNodeId] of [...tab.refs.entries()]) {
+        if (!refs.has(ref)) {
+          tab.refs.delete(ref);
+          if (tab.backendToRef.get(backendNodeId) === ref) {
+            tab.backendToRef.delete(backendNodeId);
+          }
+        }
+      }
     }
     return tab.snapshotId;
   }

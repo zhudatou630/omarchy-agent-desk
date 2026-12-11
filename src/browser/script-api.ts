@@ -26,25 +26,25 @@ export const SCRIPT_API_METHODS = [
 export type ScriptApiMethod = (typeof SCRIPT_API_METHODS)[number];
 
 export interface ScriptDeskApi {
-  open: (url: string, opts?: { newTab?: boolean; tabId?: string }) => Promise<unknown>;
-  snapshot: (opts?: { interactiveOnly?: boolean; maxNodes?: number; tabId?: string }) => Promise<unknown>;
-  read: (opts?: { maxChars?: number; tabId?: string }) => Promise<unknown>;
-  click: (ref: string, opts?: { button?: "left" | "right" | "middle"; clickCount?: number; force?: boolean; tabId?: string }) => Promise<unknown>;
-  fill: (ref: string, text: string, opts?: { clear?: boolean; submit?: boolean; tabId?: string }) => Promise<unknown>;
-  select: (ref: string, value: string, opts?: { tabId?: string }) => Promise<unknown>;
-  hover: (ref: string, opts?: { tabId?: string }) => Promise<unknown>;
-  press: (key: string, opts?: { tabId?: string }) => Promise<unknown>;
-  type: (text: string, opts?: { tabId?: string }) => Promise<unknown>;
-  scroll: (opts?: { deltaY?: number; deltaX?: number; ref?: string; tabId?: string }) => Promise<unknown>;
-  eval: (expression: string, opts?: { tabId?: string }) => Promise<unknown>;
-  wait: (opts: { timeMs?: number; text?: string; urlContains?: string; selector?: string; timeoutMs?: number; tabId?: string }) => Promise<unknown>;
-  screenshot: (opts?: { outPath?: string; fullPage?: boolean; tabId?: string }) => Promise<unknown>;
+  open: (url: string, opts?: { newTab?: boolean; tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  snapshot: (opts?: { interactiveOnly?: boolean; maxNodes?: number; tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  read: (opts?: { maxChars?: number; tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  click: (ref: string, opts?: { button?: "left" | "right" | "middle"; clickCount?: number; force?: boolean; tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  fill: (ref: string, text: string, opts?: { clear?: boolean; submit?: boolean; tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  select: (ref: string, value: string, opts?: { tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  hover: (ref: string, opts?: { tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  press: (key: string, opts?: { tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  type: (text: string, opts?: { tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  scroll: (opts?: { deltaY?: number; deltaX?: number; ref?: string; tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  eval: (expression: string, opts?: { tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  wait: (opts: { timeMs?: number; text?: string; urlContains?: string; selector?: string; timeoutMs?: number; tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  screenshot: (opts?: { outPath?: string; fullPage?: boolean; tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
   tabs: (opts?: { all?: boolean }) => Promise<unknown>;
   newTab: (url?: string) => Promise<unknown>;
-  useTab: (tabId: string) => Promise<unknown>;
+  useTab: (tabId: string, opts?: { claim?: boolean; allowForeign?: boolean }) => Promise<unknown>;
   closeTab: (tabId?: string) => Promise<unknown>;
-  console: (opts?: { onlyErrors?: boolean; limit?: number; clear?: boolean; tabId?: string }) => Promise<unknown>;
-  viewport: (width: number, height: number, opts?: { deviceScaleFactor?: number; mobile?: boolean; tabId?: string }) => Promise<unknown>;
+  console: (opts?: { onlyErrors?: boolean; limit?: number; clear?: boolean; tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  viewport: (width: number, height: number, opts?: { deviceScaleFactor?: number; mobile?: boolean; tabId?: string; allowForeign?: boolean }) => Promise<unknown>;
   notifyHuman: (message: string) => Promise<unknown>;
 }
 
@@ -174,22 +174,23 @@ export interface ScriptOptionSpec {
 
 // Single source of truth for `desk run` option validation in script-worker.ts.
 export const SCRIPT_API_OPTION_SPECS: Partial<Record<ScriptApiMethod, ScriptOptionSpec>> = {
-  open: { argIndex: 1, keys: ["newTab", "tabId"], hints: { new: "newTab" } },
-  snapshot: { argIndex: 0, keys: ["interactiveOnly", "maxNodes", "tabId"], hints: { interactive: "interactiveOnly", max: "maxNodes" } },
-  read: { argIndex: 0, keys: ["maxChars", "tabId"], hints: { max: "maxChars" } },
-  click: { argIndex: 1, keys: ["button", "clickCount", "force", "tabId"], hints: { right: "button", double: "clickCount" } },
-  fill: { argIndex: 2, keys: ["clear", "submit", "tabId"] },
-  select: { argIndex: 2, keys: ["tabId"] },
-  hover: { argIndex: 1, keys: ["tabId"] },
-  press: { argIndex: 1, keys: ["tabId"] },
-  type: { argIndex: 1, keys: ["tabId"] },
-  scroll: { argIndex: 0, keys: ["deltaY", "deltaX", "ref", "tabId"], hints: { y: "deltaY", x: "deltaX" } },
-  eval: { argIndex: 1, keys: ["tabId"] },
-  wait: { argIndex: 0, keys: ["timeMs", "text", "urlContains", "selector", "timeoutMs", "tabId"], hints: { ms: "timeMs", timeout: "timeoutMs", url: "urlContains" } },
-  screenshot: { argIndex: 0, keys: ["outPath", "fullPage", "tabId"], hints: { full: "fullPage", path: "outPath" } },
+  open: { argIndex: 1, keys: ["newTab", "tabId", "allowForeign"], hints: { new: "newTab" } },
+  snapshot: { argIndex: 0, keys: ["interactiveOnly", "maxNodes", "tabId", "allowForeign"], hints: { interactive: "interactiveOnly", max: "maxNodes" } },
+  read: { argIndex: 0, keys: ["maxChars", "tabId", "allowForeign"], hints: { max: "maxChars" } },
+  click: { argIndex: 1, keys: ["button", "clickCount", "force", "tabId", "allowForeign"], hints: { right: "button", double: "clickCount" } },
+  fill: { argIndex: 2, keys: ["clear", "submit", "tabId", "allowForeign"] },
+  select: { argIndex: 2, keys: ["tabId", "allowForeign"] },
+  hover: { argIndex: 1, keys: ["tabId", "allowForeign"] },
+  press: { argIndex: 1, keys: ["tabId", "allowForeign"] },
+  type: { argIndex: 1, keys: ["tabId", "allowForeign"] },
+  scroll: { argIndex: 0, keys: ["deltaY", "deltaX", "ref", "tabId", "allowForeign"], hints: { y: "deltaY", x: "deltaX" } },
+  eval: { argIndex: 1, keys: ["tabId", "allowForeign"] },
+  wait: { argIndex: 0, keys: ["timeMs", "text", "urlContains", "selector", "timeoutMs", "tabId", "allowForeign"], hints: { ms: "timeMs", timeout: "timeoutMs", url: "urlContains" } },
+  screenshot: { argIndex: 0, keys: ["outPath", "fullPage", "tabId", "allowForeign"], hints: { full: "fullPage", path: "outPath" } },
   tabs: { argIndex: 0, keys: ["all"] },
-  console: { argIndex: 0, keys: ["onlyErrors", "limit", "clear", "tabId"], hints: { errorsOnly: "onlyErrors", errors: "onlyErrors" } },
-  viewport: { argIndex: 2, keys: ["deviceScaleFactor", "mobile", "tabId"], hints: { dpr: "deviceScaleFactor" } },
+  useTab: { argIndex: 1, keys: ["claim", "allowForeign"], hints: { force: "allowForeign" } },
+  console: { argIndex: 0, keys: ["onlyErrors", "limit", "clear", "tabId", "allowForeign"], hints: { errorsOnly: "onlyErrors", errors: "onlyErrors" } },
+  viewport: { argIndex: 2, keys: ["deviceScaleFactor", "mobile", "tabId", "allowForeign"], hints: { dpr: "deviceScaleFactor" } },
 };
 
 export const DESKTOP_SCRIPT_API_OPTION_SPECS: Partial<Record<DesktopScriptApiMethod, ScriptOptionSpec>> = {

@@ -23,10 +23,6 @@ interface HyprMonitor {
   specialWorkspace?: { id: number; name: string };
 }
 
-export async function isHyprlandAvailable(exec: DesktopExec = defaultDesktopExec): Promise<boolean> {
-  return await exec.isHyprlandAvailable();
-}
-
 export async function launchInSpecialWorkspace(
   shellCommand: string,
   workspace = "special:agent",

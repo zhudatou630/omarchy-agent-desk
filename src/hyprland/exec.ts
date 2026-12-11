@@ -111,18 +111,32 @@ export const defaultDesktopExec: DesktopExec = {
         }
       });
 
-      child.on("close", (code) => {
+      child.on("close", (code, signal) => {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          if (code !== 0 && code !== null) {
-            reject(new Error(stderr.trim() || `${file} exited with code ${code}`));
+          if (code !== 0) {
+            reject(
+              new Error(
+                stderr.trim() ||
+                  (signal
+                    ? `${file} terminated by signal ${signal}`
+                    : `${file} exited with code ${code}`),
+              ),
+            );
           } else {
-            resolve({ exitCode: code ?? 0 });
+            resolve({ exitCode: 0 });
           }
         }
       });
 
+      if (!child.stdin) {
+        settled = true;
+        clearTimeout(timer);
+        child.kill("SIGKILL");
+        reject(new Error(`${file} spawned without stdin pipe`));
+        return;
+      }
       child.stdin.on("error", () => {});
       child.stdin.end(input, "utf8");
     });

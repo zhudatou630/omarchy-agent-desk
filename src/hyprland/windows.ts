@@ -1,17 +1,7 @@
-import {
-  existsSync,
-  readdirSync,
-  readFileSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { DeskConfig } from "../shared/config.ts";
 import type { ActionOutcome, WindowInfo, WindowOrigin } from "../shared/protocol.ts";
 import { DeskError } from "../shared/errors.ts";
-import { ensureDir, errorMessage, normalizeSpaceName, sleep, throwIfAborted } from "../shared/util.ts";
+import { sleep, throwIfAborted } from "../shared/util.ts";
 import { UNOWNED_SPACE } from "../daemon/spaces.ts";
 import { defaultDesktopExec, luaQuote, type DesktopExec } from "./exec.ts";
 import {
@@ -23,13 +13,20 @@ import {
   type AtspiRunner,
   type AtspiWaitQueryResponse,
 } from "./atspi.ts";
+import {
+  BROWSER_WINDOW_SPACE,
+  encodeSpaceHex,
+  getScopeActiveState,
+  launchDesktopApp,
+  listActiveAgentScopes,
+  parseUnitFromCgroup,
+  stopScopeUnit,
+  stopScopeUnits,
+  type LaunchDesktopAppOptions,
+} from "./launcher.ts";
+import { WindowUiRefRegistry } from "./ui-refs.ts";
 
-export const BROWSER_WINDOW_SPACE = "browser";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const LAUNCH_HELPER_PATH = join(__dirname, "launch-helper.ts");
-const CGROUP_UNIT_RE = /\b(agent-desk-app-([0-9a-f]{2,120})-([a-z0-9]+)\.scope)\b/;
-const STALE_LAUNCH_FILE_MS = 5 * 60_000;
+export { BROWSER_WINDOW_SPACE, encodeSpaceHex, parseUnitFromCgroup };
 
 // Never allow automated mutations against lock-screen or privilege-escalation prompts.
 const PROTECTED_SYSTEM_CLASS_RE =
@@ -84,69 +81,6 @@ interface DesktopSpaceRecord {
   units: Set<string>;
 }
 
-interface LaunchStatusPayload {
-  exitedAt?: number;
-  exitCode?: number;
-  signal?: string;
-  error?: string;
-  tail?: string;
-}
-
-interface WindowUiRefBucket {
-  snapshotId: number;
-  keyToRef: Map<string, string>;
-  pathToRef: Map<string, string>;
-  refs: Set<string>;
-}
-
-const MAX_WINDOW_UI_KEY_CACHE = 4096;
-
-function shellSingleQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-function safeUnlink(path: string | undefined): void {
-  if (!path) return;
-  try {
-    unlinkSync(path);
-  } catch {}
-}
-
-function pruneStaleLaunchFiles(launchDir: string): void {
-  const cutoff = Date.now() - STALE_LAUNCH_FILE_MS;
-  try {
-    for (const name of readdirSync(launchDir)) {
-      const file = join(launchDir, name);
-      try {
-        if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
-      } catch {}
-    }
-  } catch {}
-}
-
-export function encodeSpaceHex(space: string): string {
-  return Buffer.from(space, "utf8").toString("hex");
-}
-
-export function parseUnitFromCgroup(cgroupText: string | null): { unit: string; space: string } | null {
-  if (!cgroupText) return null;
-  const m = CGROUP_UNIT_RE.exec(cgroupText);
-  if (!m) return null;
-  const unit = m[1];
-  const hex = m[2];
-  if (hex.length % 2 !== 0) return null;
-  try {
-    const decoded = Buffer.from(hex, "hex").toString("utf8");
-    const norm = normalizeSpaceName(decoded);
-    if (!decoded || norm !== decoded || norm === UNOWNED_SPACE || norm === BROWSER_WINDOW_SPACE) {
-      return null;
-    }
-    return { unit, space: norm };
-  } catch {
-    return null;
-  }
-}
-
 function hasAgentDeskTag(tags: string[]): boolean {
   return tags.some((t) => t === "agent-desk" || t === "agent-desk*");
 }
@@ -156,14 +90,13 @@ export class DesktopWindowManager {
   private exec: DesktopExec;
   private atspi: AtspiRunner;
   private nextWinNum = 1;
-  private nextUiRefNum = 1;
   private readonly windowsById = new Map<string, ManagedWindow>();
   private readonly winIdByStableId = new Map<string, string>();
   private readonly spaces = new Map<string, DesktopSpaceRecord>();
-  private readonly uiRefs = new Map<string, AtspiRefEntry>();
-  private readonly uiBucketsByWinId = new Map<string, WindowUiRefBucket>();
+  private readonly uiRefRegistry = new WindowUiRefRegistry();
   private syncChain: Promise<void> = Promise.resolve();
   private initialSyncDone = false;
+  private scopesRecovered = false;
 
   constructor(
     config: DeskConfig,
@@ -277,50 +210,18 @@ export class DesktopWindowManager {
   }
 
   private async recoverActiveScopes(): Promise<void> {
-    try {
-      const res = await this.exec.runFile(
-        "systemctl",
-        [
-          "--user",
-          "list-units",
-          "--type=scope",
-          "--state=active",
-          "--no-legend",
-          "--plain",
-          "agent-desk-app-*.scope",
-        ],
-        { timeoutMs: 2500 },
-      );
-      for (const line of res.stdout.split(/\r?\n/)) {
-        const parsed = parseUnitFromCgroup(line);
-        if (parsed) {
-          const sp = this.ensureSpace(parsed.space);
-          sp.units.add(parsed.unit);
-        }
-      }
-    } catch {}
-  }
-
-  private async isScopeActive(unit: string): Promise<boolean> {
-    try {
-      const res = await this.exec.runFile(
-        "systemctl",
-        ["--user", "show", "-p", "ActiveState", "--value", unit],
-        { timeoutMs: 2000 },
-      );
-      const state = res.stdout.trim();
-      return state === "active" || state === "activating";
-    } catch {
-      return false;
+    const res = await listActiveAgentScopes(this.exec);
+    if (!res.ok) return;
+    for (const { space, unit } of res.scopes) {
+      const sp = this.ensureSpace(space);
+      sp.units.add(unit);
     }
+    this.scopesRecovered = true;
   }
 
   private async stopUnitAndReleaseIfStopped(unit: string, sp?: DesktopSpaceRecord): Promise<void> {
-    try {
-      await this.exec.runFile("systemctl", ["--user", "stop", unit], { timeoutMs: 3000 });
+    if (await stopScopeUnit(this.exec, unit)) {
       sp?.units.delete(unit);
-    } catch {
-      // Keep unit in sp.units so a later space.close / reaper can retry stopping it.
     }
   }
 
@@ -348,7 +249,7 @@ export class DesktopWindowManager {
     }
 
     const isInitialSync = !this.initialSyncDone;
-    if (isInitialSync) {
+    if (!this.scopesRecovered) {
       await this.recoverActiveScopes();
     }
 
@@ -499,7 +400,7 @@ export class DesktopWindowManager {
       const sp = this.spaces.get(space);
       if (!sp || !sp.units.has(unit)) continue;
       const stillReferenced = [...this.windowsById.values()].some((w) => w.unit === unit);
-      if (!stillReferenced && !(await this.isScopeActive(unit))) {
+      if (!stillReferenced && (await getScopeActiveState(this.exec, unit)) === "inactive") {
         sp.units.delete(unit);
       }
     }
@@ -589,28 +490,8 @@ export class DesktopWindowManager {
     }
   }
 
-  private ensureUiBucket(winId: string): WindowUiRefBucket {
-    let bucket = this.uiBucketsByWinId.get(winId);
-    if (!bucket) {
-      bucket = {
-        snapshotId: 0,
-        keyToRef: new Map(),
-        pathToRef: new Map(),
-        refs: new Set(),
-      };
-      this.uiBucketsByWinId.set(winId, bucket);
-    }
-    return bucket;
-  }
-
   allocateUiRef(winId: string, nodeKey: string): string {
-    const bucket = this.ensureUiBucket(winId);
-    const existing = bucket.keyToRef.get(nodeKey);
-    if (existing) return existing;
-    const ref = `@u${this.nextUiRefNum++}`;
-    bucket.keyToRef.set(nodeKey, ref);
-    bucket.refs.add(ref);
-    return ref;
+    return this.uiRefRegistry.allocateUiRef(winId, nodeKey);
   }
 
   storeWindowSnapshotRefs(winId: string, refTargets: Map<string, AtspiRefTarget>): number {
@@ -618,64 +499,11 @@ export class DesktopWindowManager {
     if (!win) {
       throw new DeskError("WINDOW_NOT_FOUND", `Window '${winId}' not found`);
     }
-    const bucket = this.ensureUiBucket(winId);
-    bucket.snapshotId += 1;
-
-    // Bound per-window ref cache growth on long-lived apps with churning dynamic widgets.
-    if (bucket.keyToRef.size > MAX_WINDOW_UI_KEY_CACHE) {
-      const liveRefs = new Set(refTargets.keys());
-      for (const [key, ref] of [...bucket.keyToRef.entries()]) {
-        if (!liveRefs.has(ref)) {
-          bucket.keyToRef.delete(key);
-          bucket.refs.delete(ref);
-          this.uiRefs.delete(ref);
-        }
-      }
-      for (const [pKey, ref] of [...bucket.pathToRef.entries()]) {
-        if (!liveRefs.has(ref)) {
-          bucket.pathToRef.delete(pKey);
-        }
-      }
-    }
-
-    for (const [ref, target] of refTargets.entries()) {
-      const pathKey = `${target.busName}|${target.path}`;
-      const prevAtPath = bucket.pathToRef.get(pathKey);
-      if (prevAtPath && prevAtPath !== ref) {
-        // A virtualized row/cell recycled the same D-Bus path for a different item:
-        // evict the older @uN ref immediately so callers holding it receive STALE_REF.
-        const prevEntry = this.uiRefs.get(prevAtPath);
-        if (prevEntry) {
-          bucket.keyToRef.delete(prevEntry.nodeKey);
-        }
-        bucket.refs.delete(prevAtPath);
-        this.uiRefs.delete(prevAtPath);
-      }
-
-      bucket.pathToRef.set(pathKey, ref);
-      bucket.keyToRef.set(target.nodeKey, ref);
-      bucket.refs.add(ref);
-      this.uiRefs.set(ref, {
-        ...target,
-        ref,
-        winId,
-        stableId: win.stableId,
-      });
-    }
-    return bucket.snapshotId;
-  }
-
-  getUiRef(ref: string): AtspiRefEntry | undefined {
-    return this.uiRefs.get(ref);
+    return this.uiRefRegistry.storeWindowSnapshotRefs(winId, win.stableId, refTargets);
   }
 
   clearWindowUiRefs(winId: string): void {
-    const bucket = this.uiBucketsByWinId.get(winId);
-    if (!bucket) return;
-    for (const ref of bucket.refs) {
-      this.uiRefs.delete(ref);
-    }
-    this.uiBucketsByWinId.delete(winId);
+    this.uiRefRegistry.clearWindowUiRefs(winId);
   }
 
   getAtspiMatchContext(win: Pick<WindowInfo, "winId" | "pid" | "unit">): {
@@ -759,14 +587,14 @@ export class DesktopWindowManager {
         forMutation: true,
         allowForeign: opts.allowForeign,
       });
-      const entry = this.uiRefs.get(ref);
+      const entry = this.uiRefRegistry.getEntry(ref);
       if (!entry || entry.winId !== win.winId || entry.stableId !== win.stableId) {
         return { win, ref, entry: undefined };
       }
       return { win, ref, entry };
     }
 
-    const entry = this.uiRefs.get(ref);
+    const entry = this.uiRefRegistry.getEntry(ref);
     if (entry && this.windowsById.has(entry.winId)) {
       const win = this.resolveSyncedWindow(space, {
         winId: entry.winId,
@@ -836,221 +664,30 @@ export class DesktopWindowManager {
 
   async launchApp(
     space: string,
-    opts: {
-      cmd: string;
-      args?: string[];
-      cwd?: string;
-      env?: Record<string, string>;
-      enableIme?: boolean;
-      float?: boolean;
-      size?: [number, number];
-      waitWindow?: boolean;
-      timeoutMs?: number;
-      signal?: AbortSignal;
-    },
+    opts: LaunchDesktopAppOptions,
   ): Promise<{ outcome: ActionOutcome; space: string; unit: string; window?: WindowInfo }> {
-    const cmd = opts.cmd.trim();
-    if (!cmd) throw new DeskError("INVALID_PARAMS", "Missing 'cmd'");
-    if (opts.size) {
-      const [w, h] = opts.size;
-      if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
-        throw new DeskError("INVALID_PARAMS", "'size' must be positive [width, height]");
-      }
-    }
-    throwIfAborted(opts.signal);
-
-    // Ensure initial sync runs before launching so newly mapped windows can be distinguished cleanly.
-    await this.syncWindows({ requireHyprland: true });
-
-    const launchDir = join(this.config.runtimeDir, "launch");
-    ensureDir(launchDir, 0o700);
-    pruneStaleLaunchFiles(launchDir);
-
-    const launchId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    const unitBase = `agent-desk-app-${encodeSpaceHex(space)}-${launchId}`;
-    const unit = `${unitBase}.scope`;
-    const waitWindow = opts.waitWindow !== false;
-    const specPath = join(launchDir, `${launchId}.spec.json`);
-    const statusPath = waitWindow ? join(launchDir, `${launchId}.status.json`) : undefined;
-    const waitingPath = waitWindow ? join(launchDir, `${launchId}.waiting`) : undefined;
-
-    const defaultEnv: Record<string, string> = {
-      GTK_A11Y: "atspi",
-      QT_LINUX_ACCESSIBILITY_ALWAYS_ON: "1",
-      ...(opts.enableIme
-        ? {}
-        : {
-            GTK_IM_MODULE: "simple",
-            QT_IM_MODULE: "none",
-            XMODIFIERS: "@im=none",
-          }),
-    };
-
-    const env: Record<string, string> = { ...defaultEnv };
-    if (opts.env) {
-      for (const [k, v] of Object.entries(opts.env)) {
-        if (typeof v === "string") env[k] = v;
-      }
-    }
-
-    writeFileSync(
-      specPath,
-      JSON.stringify({
-        cmd,
-        args: opts.args ?? [],
-        ...(opts.cwd ? { cwd: opts.cwd } : {}),
-        env,
-      }),
-      { mode: 0o600 },
-    );
-    if (waitingPath) {
-      writeFileSync(waitingPath, "", { mode: 0o600 });
-    }
-
-    const helperArgs = [
-      shellSingleQuote(process.execPath),
-      shellSingleQuote(LAUNCH_HELPER_PATH),
-      shellSingleQuote(specPath),
-      ...(statusPath && waitingPath
-        ? [shellSingleQuote(statusPath), shellSingleQuote(waitingPath)]
-        : []),
-    ];
-
-    const shellCmd = [
-      "systemd-run",
-      "--user",
-      "--scope",
-      "--quiet",
-      "--collect",
-      `--unit=${unitBase}`,
-      "--",
-      ...helperArgs,
-    ].join(" ");
-
-    const ruleParts = [
-      `workspace = ${luaQuote(`${this.config.hyprWorkspace} silent`)}`,
-      "no_initial_focus = true",
-      `tag = "+agent-desk"`,
-    ];
-    if (opts.float) ruleParts.push("float = true");
-    if (opts.size) {
-      ruleParts.push(`size = { ${Math.round(opts.size[0])}, ${Math.round(opts.size[1])} }`);
-    }
-
-    const lua = `hl.exec_cmd(${luaQuote(shellCmd)}, { ${ruleParts.join(", ")} })`;
-    const sp = this.ensureSpace(space);
-    sp.units.add(unit);
-
-    try {
-      const res = await this.exec.runFile("hyprctl", ["eval", lua], { timeoutMs: 3000 });
-      if (res.stdout.trim() !== "ok") {
-        throw new DeskError("HYPRCTL_ERROR", `hyprctl eval hl.exec_cmd failed: ${res.stdout.trim()}`);
-      }
-    } catch (err) {
-      sp.units.delete(unit);
-      safeUnlink(waitingPath);
-      safeUnlink(statusPath);
-      safeUnlink(specPath);
-      if (err instanceof DeskError) throw err;
-      throw new DeskError("LAUNCH_FAILED", `Failed to dispatch launch: ${errorMessage(err)}`);
-    }
-
-    if (!waitWindow) {
-      return { outcome: "delivered", space, unit };
-    }
-
-    const timeoutMs = Math.max(200, Math.min(opts.timeoutMs ?? 15_000, 60_000));
-    const startedAt = Date.now();
-    const deadline = startedAt + timeoutMs;
-    let shouldStopUnitOnExit = true;
-    let cachedExitZeroStatus: LaunchStatusPayload | undefined;
-
-    try {
-      while (Date.now() < deadline) {
-        throwIfAborted(opts.signal);
-        await this.syncWindows();
-        const matched = [...this.windowsById.values()].find((w) => w.unit === unit);
-        if (matched) {
-          shouldStopUnitOnExit = false;
-          sp.activeWinId = matched.winId;
-          // Remove sentinel first so launch-helper never writes a status file when the app exits later.
-          safeUnlink(waitingPath);
-          safeUnlink(statusPath);
-          // Brief settle so the client commits its initial Wayland buffer before follow-up grim -T.
-          await sleep(80);
-          await this.syncWindows();
-          const refreshed = this.windowsById.get(matched.winId) ?? matched;
-          return {
-            outcome: "delivered",
-            space,
-            unit,
-            window: this.toWindowInfo(refreshed),
-          };
-        }
-
-        if (statusPath && existsSync(statusPath)) {
-          let status: LaunchStatusPayload = {};
-          try {
-            status = JSON.parse(readFileSync(statusPath, "utf8")) as LaunchStatusPayload;
-          } catch {}
-          safeUnlink(statusPath);
-
-          const code = status.exitCode ?? 1;
-          if (code !== 0) {
-            shouldStopUnitOnExit = true;
-            const tailSuffix = status.tail ? ` Output: ${status.tail.slice(0, 600)}` : "";
-            throw new DeskError(
-              "LAUNCH_FAILED",
-              `'${cmd}' exited with code ${code}${status.error ? ` (${status.error})` : ""} before opening a window.${tailSuffix}`,
-              status,
-            );
-          }
-          // Parent exited 0: a double-forking launcher may still have a live child in the scope
-          // about to map its window. Keep waiting while the scope stays active.
-          cachedExitZeroStatus = status;
-        }
-
-        if (cachedExitZeroStatus) {
-          const active = await this.isScopeActive(unit);
-          if (!active) {
-            // Re-sync one final time in case the window mapped just before checking scope state.
-            await this.syncWindows();
-            const lateMatch = [...this.windowsById.values()].find((w) => w.unit === unit);
-            if (lateMatch) {
-              shouldStopUnitOnExit = false;
-              sp.activeWinId = lateMatch.winId;
-              return {
-                outcome: "delivered",
-                space,
-                unit,
-                window: this.toWindowInfo(lateMatch),
-              };
-            }
-            shouldStopUnitOnExit = false;
-            sp.units.delete(unit);
-            const tailSuffix = cachedExitZeroStatus.tail
-              ? ` Output: ${cachedExitZeroStatus.tail.slice(0, 600)}`
-              : "";
-            throw new DeskError(
-              "LAUNCH_HANDED_OFF",
-              `'${cmd}' exited 0 without opening a window in its scope (likely handed off to an existing running instance).${tailSuffix}`,
-              cachedExitZeroStatus,
-            );
-          }
-        }
-
-        await sleep(120);
-      }
-
-      throw new DeskError("LAUNCH_NO_WINDOW", `'${cmd}' did not open a window within ${timeoutMs}ms`);
-    } finally {
-      safeUnlink(waitingPath);
-      safeUnlink(statusPath);
-      safeUnlink(specPath);
-      if (shouldStopUnitOnExit) {
-        await this.stopUnitAndReleaseIfStopped(unit, sp);
-      }
-    }
+    return await launchDesktopApp(space, opts, {
+      config: this.config,
+      exec: this.exec,
+      syncWindows: (syncOpts) => this.syncWindows(syncOpts),
+      registerSpaceUnit: (spName, unit) => {
+        this.ensureSpace(spName).units.add(unit);
+      },
+      unregisterSpaceUnit: (spName, unit) => {
+        this.spaces.get(spName)?.units.delete(unit);
+      },
+      findWindowByUnit: (unit) => {
+        const win = [...this.windowsById.values()].find((w) => w.unit === unit);
+        return win ? this.toWindowInfo(win) : undefined;
+      },
+      getWindowById: (winId) => {
+        const win = this.windowsById.get(winId);
+        return win ? this.toWindowInfo(win) : undefined;
+      },
+      setActiveWindow: (spName, winId) => {
+        this.ensureSpace(spName).activeWinId = winId;
+      },
+    });
   }
 
   async waitForWindow(
@@ -1084,7 +721,7 @@ export class DesktopWindowManager {
       throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
     }
 
-    if (opts.timeMs !== undefined && opts.timeMs > 0) {
+    if (typeof opts.timeMs === "number" && Number.isFinite(opts.timeMs) && opts.timeMs > 0) {
       const waitMs = Math.min(opts.timeMs, 60_000);
       const end = Date.now() + waitMs;
       while (Date.now() < end) {
@@ -1096,7 +733,11 @@ export class DesktopWindowManager {
       }
     }
 
-    const timeoutMs = Math.max(100, Math.min(opts.timeoutMs ?? 15_000, 60_000));
+    const rawTimeoutMs =
+      typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
+        ? opts.timeoutMs
+        : 15_000;
+    const timeoutMs = Math.max(100, Math.min(rawTimeoutMs, 60_000));
     const deadline = Date.now() + timeoutMs;
     const includeForeign = Boolean(opts.all || opts.allowForeign || opts.winId);
     const classNeedle = opts.appClass?.toLowerCase();
@@ -1349,7 +990,11 @@ export class DesktopWindowManager {
       { timeoutMs: 2500 },
     );
 
-    const graceMs = opts.graceMs ?? (opts.force ? 800 : 2500);
+    const defaultGrace = opts.force ? 800 : 2500;
+    const graceMs =
+      typeof opts.graceMs === "number" && Number.isFinite(opts.graceMs)
+        ? Math.max(0, opts.graceMs)
+        : defaultGrace;
     const deadline = Date.now() + graceMs;
     while (Date.now() < deadline) {
       throwIfAborted(opts.signal);
@@ -1458,23 +1103,8 @@ export class DesktopWindowManager {
       }
     }
 
-    const failedUnits = new Set<string>();
     const unitList = [...units];
-    if (unitList.length > 0) {
-      try {
-        await this.exec.runFile("systemctl", ["--user", "stop", ...unitList], {
-          timeoutMs: 4000,
-        });
-      } catch {
-        for (const unit of unitList) {
-          try {
-            await this.exec.runFile("systemctl", ["--user", "stop", unit], { timeoutMs: 3000 });
-          } catch {
-            failedUnits.add(unit);
-          }
-        }
-      }
-    }
+    const failedUnits = await stopScopeUnits(this.exec, unitList);
 
     if (failedUnits.size > 0 && sp) {
       sp.units = failedUnits;
