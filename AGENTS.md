@@ -89,6 +89,12 @@ hyprctl reload && hyprctl configerrors
 desk stop-browser
 ```
 
-## Phase 2 Extension Point (Wayland Desktop Control)
+## Roadmap
 
-Future non-browser desktop automation belongs under `src/hyprland/` (e.g. `windows.ts`, `input.ts`, `atspi.ts` using `hyprctl`, `grim`, `wtype`, `wl-copy`, and AT-SPI over D-Bus) wired into `DeskCore` as `desktop.*` RPC methods — reusing the same daemon, queue, CLI, and `/mcp` surface.
+- **Phase 1 (Done)** — Browser Control: Dual Chrome (`workspace` persistent headed in `special:agent` + `ephemeral` headless), raw CDP, per-Space tab isolation, `@eN` AXTree snapshots, telemetry, `desk run` worker batching, CLI & `/mcp`.
+- **Phase 2a (Done)** — Wayland / Hyprland Desktop Foundation: Silent `special:agent` app launch (`systemd-run --user --scope` cgroup tracking + `stableId` `wN` keying), `grim -T` zero-focus-theft per-window screenshots, targeted `send_key_state` keys/ASCII + `--focus` `wtype` Unicode, `wl-paste`/`wl-copy` clipboard across CLI, `desk run` (`desktop.*`), and `/mcp` (`desktop_*`).
+- **Phase 2b (Next)** — AT-SPI 2.0 Semantic UI Tree & Actions (`src/hyprland/atspi.ts`): Window-to-AT-SPI frame matching, `desktop.snapshot` (`@uN` refs) & `desktop.read`, and zero-focus-theft background `desktop.click` (`Action`) & `desktop.fill` (`EditableText` / `Value` for unfocused Unicode/CJK input).
+- **Phase 3 (On-Demand Enhancements — build as needed)**:
+  1. **Coordinate Pointer Fallback (`desktop.clickAt`)**: Window-relative `(x, y)` click/scroll fallback paired with `grim -T` visual inspection for custom-drawn / XWayland / Canvas / QML surfaces that do not expose AT-SPI nodes (e.g. FTNN charts, embedded mini-apps).
+  2. **Browser File Upload & Download Helpers (`page.upload` / downloads)**: Direct CDP `DOM.setFileInputFiles` on `@eN` file inputs (bypassing OS `xdg-desktop-portal` file chooser dialogs) plus per-Space download directory tracking.
+  3. **Omarchy Shell Bar Indicator (Quickshell Plugin)**: Minimal bar status dot showing whether background agents are active in `special:agent` or waiting on `paused` human takeover (click to toggle `special:agent`).
