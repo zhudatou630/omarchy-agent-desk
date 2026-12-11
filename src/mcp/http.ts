@@ -28,7 +28,7 @@ const SERVER_INSTRUCTIONS = [
   "Omarchy Agent Desk: OS-isolated Chrome and native Wayland/Hyprland desktop apps in special:agent (human-visible on Super+Alt+A, zero focus theft) plus on-demand headless Chrome (mode='ephemeral').",
   "Every MCP session automatically gets its own isolated Space; pass 'space' to share or switch spaces.",
   "Browser workflow: open -> read (for text) or snapshot (for @eN refs) -> click/fill/select/press -> wait. Prefer script_run (exposes both `page.*` and `desktop.*`) to batch multi-step interactions in one call.",
-  "Desktop workflow: desktop_launch (spawns silently in special:agent) -> desktop_shot (grim -T background window capture) / desktop_key / desktop_type -> desktop_close. User windows ('human') can be inspected with desktop_windows(all=true) and controlled only when allowForeign=true.",
+  "Desktop workflow: desktop_launch (spawns silently in special:agent) -> desktop_read (semantic text) or desktop_snapshot (AT-SPI @uN control refs) -> desktop_click / desktop_fill (zero-focus background Unicode/Chinese input) / desktop_shot (grim -T capture) / desktop_key / desktop_type -> desktop_close. User windows ('human') can be inspected read-only and controlled only when allowForeign=true.",
   "When login/2FA/CAPTCHA is required, call human_notify (pause=true blocks mutating actions until human_resume or 'desk resume').",
 ].join("\n");
 
@@ -121,7 +121,8 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: "space_close",
-    description: "Close all tabs belonging to this Space.",
+    description:
+      "Close all browser tabs and agent-launched desktop windows belonging to this Space (claimed user windows revert to 'human').",
     inputSchema: {
       type: "object",
       properties: {
@@ -328,12 +329,17 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: "script_run",
-    description: "Execute a multi-step async JS block inside the daemon using `desk`/`page` helpers in a single round-trip.",
+    description:
+      "Execute a multi-step async JS block inside the daemon using `desk`/`page` and `desktop` helpers in a single round-trip.",
     inputSchema: {
       type: "object",
       required: ["code"],
       properties: {
-        code: { type: "string", description: "Async JS body with access to `desk`/`page` methods and `return` value." },
+        code: {
+          type: "string",
+          description:
+            "Async JS body with access to `desk`/`page.*` (browser) and `desktop.*` (Wayland/AT-SPI) methods and `return` value.",
+        },
         timeoutMs: { type: "number" },
         mode: COMMON_TARGET_PROPS.mode,
         space: COMMON_TARGET_PROPS.space,
@@ -420,19 +426,72 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: "desktop_wait",
-    description: "Wait for a desktop window matching winId / appClass / titleContains to appear or close (gone=true).",
+    description: "Wait for a desktop window matching winId / appClass / titleContains (and/or AT-SPI semantic text / role inside the window) to appear or disappear (gone=true).",
     inputSchema: {
       type: "object",
       properties: {
         winId: COMMON_DESKTOP_PROPS.winId,
         appClass: { type: "string", description: "Exact window class / app-id (case-insensitive)." },
         titleContains: { type: "string", description: "Case-insensitive window title substring." },
-        gone: { type: "boolean", description: "Wait until matching window(s) close." },
+        text: { type: "string", description: "Case-insensitive AT-SPI semantic text substring to wait for inside the window." },
+        role: { type: "string", description: "Case-insensitive AT-SPI control role (e.g. 'dialog', 'button', 'label') to wait for." },
+        gone: { type: "boolean", description: "Wait until matching window(s) or AT-SPI node(s) disappear." },
         all: { type: "boolean", description: "Search across user ('human') windows too." },
         allowForeign: COMMON_DESKTOP_PROPS.allowForeign,
         timeMs: { type: "number" },
         timeoutMs: { type: "number" },
         space: COMMON_DESKTOP_PROPS.space,
+      },
+    },
+  },
+  {
+    name: "desktop_snapshot",
+    description: "Capture a compact AT-SPI 2.0 semantic accessibility tree of a desktop window with daemon-wide @uN control refs, states, and bounds (zero focus theft).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        interactiveOnly: { type: "boolean", description: "Only emit interactive controls with @uN refs." },
+        maxNodes: { type: "number", description: "Maximum number of interactive nodes (default 260)." },
+        ...COMMON_DESKTOP_PROPS,
+      },
+    },
+  },
+  {
+    name: "desktop_read",
+    description: "Extract clean visible semantic text (including active dialogs/alerts) from a desktop window via AT-SPI 2.0 without taking a screenshot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        maxChars: { type: "number", description: "Character limit (default 16000)." },
+        ...COMMON_DESKTOP_PROPS,
+      },
+    },
+  },
+  {
+    name: "desktop_click",
+    description: "Trigger a desktop control by @uN ref via AT-SPI Action / Selection in the background (zero focus theft, zero pointer movement).",
+    inputSchema: {
+      type: "object",
+      required: ["ref"],
+      properties: {
+        ref: { type: "string", description: "Desktop control ref like '@u3' from desktop_snapshot." },
+        action: { type: "string", description: "Optional explicit AT-SPI action name (e.g. 'click', 'toggle', 'activate')." },
+        ...COMMON_DESKTOP_PROPS,
+      },
+    },
+  },
+  {
+    name: "desktop_fill",
+    description: "Fill arbitrary Unicode / Chinese text (or numeric Value) into a desktop control by @uN ref via AT-SPI EditableText / Value in the background with zero focus theft, verifying the committed value.",
+    inputSchema: {
+      type: "object",
+      required: ["ref", "text"],
+      properties: {
+        ref: { type: "string", description: "Desktop control ref like '@u1' from desktop_snapshot." },
+        text: { type: "string", description: "Unicode text (or number string for Value controls) to fill." },
+        clear: { type: "boolean", description: "Clear existing value first (default true)." },
+        submit: { type: "boolean", description: "Focus the control inside its window and send Return after filling (zero OS focus theft)." },
+        ...COMMON_DESKTOP_PROPS,
       },
     },
   },
@@ -467,7 +526,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: "desktop_type",
-    description: "Type text into a desktop window. Printable US-ASCII is sent in the background without stealing focus; Unicode/CJK requires focus=true.",
+    description: "Type keyboard text into a desktop window. Printable US-ASCII is sent in the background without stealing focus; for zero-focus Unicode/Chinese input prefer desktop_fill('@uN', text), or pass focus=true to type via wtype.",
     inputSchema: {
       type: "object",
       required: ["text"],
@@ -554,6 +613,10 @@ const TOOL_TO_RPC: Record<string, string> = {
   desktop_launch: "desktop.launch",
   desktop_use: "desktop.use",
   desktop_wait: "desktop.wait",
+  desktop_snapshot: "desktop.snapshot",
+  desktop_read: "desktop.read",
+  desktop_click: "desktop.click",
+  desktop_fill: "desktop.fill",
   desktop_shot: "desktop.shot",
   desktop_key: "desktop.key",
   desktop_type: "desktop.type",
@@ -820,7 +883,10 @@ export class McpHttpHandler {
         }
 
         const textSummary =
-          toolName === "snapshot" && result && typeof result === "object" && "text" in result
+          (toolName === "snapshot" || toolName === "desktop_snapshot") &&
+          result &&
+          typeof result === "object" &&
+          "text" in result
             ? String((result as { text: string }).text || "(empty snapshot)")
             : JSON.stringify(result);
 

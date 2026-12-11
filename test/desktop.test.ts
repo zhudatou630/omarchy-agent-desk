@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DeskCore } from "../src/daemon/core.ts";
 import { UNOWNED_SPACE } from "../src/daemon/spaces.ts";
 import { loadConfig } from "../src/shared/config.ts";
@@ -22,7 +23,22 @@ import {
   parseUnitFromCgroup,
 } from "../src/hyprland/windows.ts";
 import { isPrintableUsAscii, normalizeHyprKey } from "../src/hyprland/input.ts";
-import type { WindowInfo } from "../src/shared/protocol.ts";
+import {
+  buildDesktopReadText,
+  buildDesktopSnapshot,
+  normalizeUiRef,
+  type AtspiHelperRequest,
+  type RawAtspiNode,
+} from "../src/hyprland/atspi.ts";
+import type {
+  DesktopClickResult,
+  DesktopFillResult,
+  DesktopReadResult,
+  DesktopSnapshotResult,
+  WindowInfo,
+} from "../src/shared/protocol.ts";
+import { parseDesktopCommand, parseGlobalFlags } from "../src/cli/desk.ts";
+import { execFileSync, spawnSync } from "node:child_process";
 
 // 1x1 valid PNG fixture
 const TINY_PNG = Buffer.from(
@@ -60,6 +76,8 @@ class FakeDesktopBackend implements DesktopExec {
   ignoreGracefulClose = new Set<string>();
   ignoreFocusDispatch = false;
   loseFocusAfterWtypeText = false;
+  closeTargetOnWtypeReturn = false;
+  failNextClientsOnce = false;
   clientsDelayOnceMs = 0;
   evalCalls: string[] = [];
   stoppedUnits: string[] = [];
@@ -82,6 +100,10 @@ class FakeDesktopBackend implements DesktopExec {
   async runFile(file: string, args: string[]): Promise<ExecResult> {
     if (file === "hyprctl") {
       if (args[0] === "clients" && args[1] === "-j") {
+        if (this.failNextClientsOnce) {
+          this.failNextClientsOnce = false;
+          throw new Error("Transient hyprctl clients timeout");
+        }
         // Snapshot at call start so an artificial delay simulates a slow stale IPC reply.
         const snap = JSON.stringify(this.clients);
         if (this.clientsDelayOnceMs > 0) {
@@ -165,6 +187,14 @@ class FakeDesktopBackend implements DesktopExec {
       if (args[0] === "--" && this.loseFocusAfterWtypeText) {
         this.activeStableId = "other-window";
       }
+      if (args[0] === "-k" && args[1] === "Return" && this.closeTargetOnWtypeReturn) {
+        this.clients = this.clients.filter((c) => c.stableId !== this.activeStableId);
+        this.activeStableId = "";
+        // Simulate Hyprland default close_special_on_empty = true when the last special window closes
+        if (!this.clients.some((c) => c.workspace.name === "special:agent")) {
+          this.specialVisible = false;
+        }
+      }
       return { stdout: "", stderr: "" };
     }
 
@@ -181,12 +211,13 @@ class FakeDesktopBackend implements DesktopExec {
         };
       }
       if (args[1] === "stop") {
-        const unit = args[2];
-        this.stoppedUnits.push(unit);
-        this.activeScopes.delete(unit);
-        for (const [pid, cg] of this.cgroups.entries()) {
-          if (cg.includes(unit)) {
-            this.clients = this.clients.filter((c) => c.pid !== pid);
+        for (const unit of args.slice(2)) {
+          this.stoppedUnits.push(unit);
+          this.activeScopes.delete(unit);
+          for (const [pid, cg] of this.cgroups.entries()) {
+            if (cg.includes(unit)) {
+              this.clients = this.clients.filter((c) => c.pid !== pid);
+            }
           }
         }
         return { stdout: "", stderr: "" };
@@ -300,7 +331,17 @@ describe("Phase 2a primitives (Lua quoting, cgroup units, XKB key normalization)
     assert.deepEqual(normalizeHyprKey("A"), { mods: "SHIFT", key: "a" });
     assert.deepEqual(normalizeHyprKey("Alt+F4"), { mods: "ALT", key: "F4" });
     assert.deepEqual(normalizeHyprKey("?"), { mods: "SHIFT", key: "slash" });
-    assert.equal(isPrintableUsAscii("Hello, World! 123\n\t"), true);
+    assert.deepEqual(normalizeHyprKey(" "), { mods: "", key: "space" });
+    assert.deepEqual(normalizeHyprKey("Ctrl+ "), { mods: "CTRL", key: "space" });
+    assert.throws(
+      () => normalizeHyprKey("Ctrl+"),
+      (e: unknown) => e instanceof DeskError && e.code === "INVALID_PARAMS",
+    );
+    assert.throws(
+      () => normalizeHyprKey("Ctrl"),
+      (e: unknown) => e instanceof DeskError && e.code === "INVALID_PARAMS",
+    );
+    assert.equal(isPrintableUsAscii("Hello, World! 123\r\n\t"), true);
     assert.equal(isPrintableUsAscii("你好"), false);
   });
 });
@@ -1051,6 +1092,1836 @@ describe("Live Hyprland special:agent GTK4 integration smoke test (opt-in via AG
         await core1.invoke("space.close", { space: liveSpace }).catch(() => {});
         await core1.shutdown();
         if (core2) await core2.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+function mkRawNode(
+  partial: Partial<RawAtspiNode> & Pick<RawAtspiNode, "path" | "role">,
+): RawAtspiNode {
+  return {
+    busName: partial.busName ?? ":1.50",
+    path: partial.path,
+    role: partial.role,
+    name: partial.name ?? "",
+    description: partial.description ?? "",
+    states: partial.states ?? ["sensitive", "showing", "visible"],
+    interfaces: partial.interfaces ?? ["Accessible", "Component"],
+    actions: partial.actions ?? [],
+    ...(partial.text !== undefined ? { text: partial.text } : {}),
+    ...(partial.value !== undefined ? { value: partial.value } : {}),
+    ...(partial.bounds !== undefined ? { bounds: partial.bounds } : {}),
+    children: partial.children ?? [],
+  };
+}
+
+describe("Phase 2b AT-SPI normalizer, read builder, and @uN ref validation", () => {
+  it("filters GTK4/Qt6 pseudo-actions, collapses composite dropdown/menu buttons, synthesizes list labels, and redacts passwords", () => {
+    const root = mkRawNode({
+      path: "/app/frame1",
+      role: "frame",
+      name: "Settings",
+      actions: ["window.close", "default.activate"],
+      children: [
+        mkRawNode({
+          path: "/app/panel",
+          role: "panel",
+          children: [
+            mkRawNode({
+              path: "/app/lbl",
+              role: "label",
+              name: "系统设置",
+              text: "系统设置",
+              interfaces: ["Accessible", "Action", "Component", "Text"],
+              actions: ["clipboard.copy", "selection.select-all", "menu.popup", "Set Focus"],
+            }),
+            mkRawNode({
+              path: "/app/entry",
+              role: "text",
+              name: "Username",
+              text: "larch",
+              states: ["editable", "focusable", "focused", "sensitive", "showing", "visible"],
+              interfaces: ["Accessible", "Action", "Component", "EditableText", "Text"],
+              actions: ["activate"],
+              bounds: { x: 10, y: 30, width: 240, height: 32 },
+            }),
+            mkRawNode({
+              path: "/app/pwd",
+              role: "password text",
+              name: "Token",
+              text: "***",
+              states: ["editable", "focusable", "sensitive", "showing", "visible"],
+              interfaces: ["Accessible", "Action", "Component", "EditableText", "Text"],
+              actions: ["activate"],
+            }),
+            mkRawNode({
+              path: "/app/dd",
+              role: "combo box",
+              name: "Beta",
+              states: ["expandable", "sensitive", "showing", "visible"],
+              children: [
+                mkRawNode({
+                  path: "/app/dd/toggle",
+                  role: "toggle button",
+                  name: "Beta",
+                  interfaces: ["Accessible", "Action", "Component"],
+                  actions: ["click"],
+                  children: [
+                    mkRawNode({
+                      path: "/app/dd/lbl",
+                      role: "label",
+                      name: "Beta",
+                      text: "Beta",
+                    }),
+                  ],
+                }),
+              ],
+            }),
+            mkRawNode({
+              path: "/app/menubtn",
+              role: "button",
+              name: "Actions",
+              actions: [],
+              children: [
+                mkRawNode({
+                  path: "/app/menubtn/toggle",
+                  role: "toggle button",
+                  name: "Actions",
+                  interfaces: ["Accessible", "Action", "Component"],
+                  actions: ["click"],
+                  children: [
+                    mkRawNode({
+                      path: "/app/menubtn/lbl",
+                      role: "label",
+                      name: "Actions",
+                      text: "Actions",
+                    }),
+                  ],
+                }),
+              ],
+            }),
+            mkRawNode({
+              path: "/app/row1",
+              role: "list item",
+              name: "",
+              states: ["selectable", "selected", "sensitive", "showing", "visible"],
+              children: [
+                mkRawNode({
+                  path: "/app/row1/lbl",
+                  role: "label",
+                  name: "项目 Alpha",
+                  text: "项目 Alpha",
+                }),
+              ],
+            }),
+            mkRawNode({
+              path: "/app/disbtn",
+              role: "button",
+              name: "Apply",
+              states: ["focusable", "showing", "visible"], // lacks 'sensitive' -> disabled
+              interfaces: ["Accessible", "Action", "Component"],
+              actions: ["click"],
+            }),
+            mkRawNode({
+              path: "/app/hidden_tab",
+              role: "panel",
+              name: "Hidden Page",
+              states: ["sensitive", "visible"], // lacks 'showing' -> pruned
+              children: [
+                mkRawNode({
+                  path: "/app/hidden_btn",
+                  role: "button",
+                  name: "Invisible Btn",
+                  actions: ["click"],
+                }),
+              ],
+            }),
+          ],
+        }),
+        mkRawNode({
+          path: "/app/modal",
+          role: "dialog",
+          name: "Confirm",
+          states: ["modal", "sensitive", "showing", "visible"],
+          children: [
+            mkRawNode({
+              path: "/app/modal/msg",
+              role: "label",
+              name: "确认保存配置？",
+              text: "确认保存配置？",
+            }),
+          ],
+        }),
+      ],
+    });
+
+    const snap = buildDesktopSnapshot([root]);
+    // Interactive refs: entry (@u1), pwd (@u2), combo (@u3), menubtn (@u4), row1 (@u5), disbtn (@u6)
+    assert.equal(snap.refs.length, 6);
+    assert.equal(snap.truncated, false);
+    assert.equal(snap.refs[0].ref, "@u1");
+    assert.equal(snap.refs[0].value, "larch");
+    assert.equal(snap.refs[0].editable, true);
+    assert.equal(snap.refs[0].focused, true);
+    assert.deepEqual(snap.refs[0].bounds, { x: 10, y: 30, width: 240, height: 32 });
+    // Automatic 'activate' on editable text is excluded from semantic actions
+    assert.equal(snap.refs[0].actions, undefined);
+
+    assert.equal(snap.refs[1].ref, "@u2");
+    assert.equal(snap.refs[1].value, "***");
+
+    assert.equal(snap.refs[2].ref, "@u3");
+    assert.equal(snap.refs[2].role, "combo box");
+    assert.deepEqual(snap.refs[2].actions, ["click"]);
+    assert.equal(snap.refTargets.get("@u3")?.triggerPath, "/app/dd/toggle");
+
+    assert.equal(snap.refs[3].ref, "@u4");
+    assert.equal(snap.refs[3].name, "Actions");
+    assert.equal(snap.refTargets.get("@u4")?.triggerPath, "/app/menubtn/toggle");
+
+    assert.equal(snap.refs[4].ref, "@u5");
+    assert.equal(snap.refs[4].name, "项目 Alpha");
+    assert.equal(snap.refs[4].selected, true);
+    assert.equal(snap.refTargets.get("@u5")?.checkName, true);
+
+    assert.equal(snap.refs[5].ref, "@u6");
+    assert.equal(snap.refs[5].enabled, false);
+    assert.equal(snap.refs[5].disabled, true);
+
+    assert.ok(!snap.text.includes("Invisible Btn"));
+    assert.ok(snap.text.includes('label "系统设置"'));
+
+    const capped = buildDesktopSnapshot([root], { interactiveOnly: true, maxNodes: 3 });
+    assert.equal(capped.refs.length, 3);
+    assert.equal(capped.truncated, true);
+    assert.ok(!capped.text.includes("系统设置"));
+
+    // Exact maxNodes === interactive control count (6) must NOT report truncated: true and must preserve trailing dialog text
+    const exactCap = buildDesktopSnapshot([root], { interactiveOnly: false, maxNodes: 6 });
+    assert.equal(exactCap.refs.length, 6);
+    assert.equal(exactCap.truncated, false);
+    assert.ok(exactCap.text.includes("确认保存配置？"));
+
+    // Open combo box with GtkPopover (panel -> scroll pane -> list -> list item) + editable entry preserves option & entry @uN refs
+    const expandedComboRoot = mkRawNode({
+      path: "/app/f2",
+      role: "frame",
+      name: "ComboFrame",
+      children: [
+        mkRawNode({
+          path: "/app/combo",
+          role: "combo box",
+          name: "Alpha",
+          states: ["expandable", "expanded", "sensitive", "showing", "visible"],
+          children: [
+            mkRawNode({
+              path: "/app/combo/entry",
+              role: "entry",
+              name: "Filter",
+              text: "Al",
+              states: ["editable", "sensitive", "showing", "visible"],
+              interfaces: ["Accessible", "Component", "EditableText", "Text"],
+            }),
+            mkRawNode({
+              path: "/app/combo/toggle",
+              role: "toggle button",
+              name: "Alpha",
+              interfaces: ["Accessible", "Action", "Component"],
+              actions: ["click"],
+            }),
+            mkRawNode({
+              path: "/app/combo/popover",
+              role: "panel",
+              children: [
+                mkRawNode({
+                  path: "/app/combo/scroll",
+                  role: "scroll pane",
+                  children: [
+                    mkRawNode({
+                      path: "/app/combo/list",
+                      role: "list",
+                      children: [
+                        mkRawNode({
+                          path: "/app/combo/opt1",
+                          role: "list item",
+                          name: "Alpha",
+                          states: ["selectable", "selected", "sensitive", "showing", "visible"],
+                        }),
+                        mkRawNode({
+                          path: "/app/combo/opt2",
+                          role: "list item",
+                          name: "Gamma",
+                          states: ["selectable", "sensitive", "showing", "visible"],
+                        }),
+                      ],
+                    }),
+                  ],
+                }),
+              ],
+            }),
+          ],
+        }),
+      ],
+    });
+    const comboSnap = buildDesktopSnapshot([expandedComboRoot]);
+    assert.deepEqual(
+      comboSnap.refs.map((r) => `${r.role}:${r.name}`),
+      ["combo box:Alpha", "entry:Filter", "list item:Alpha", "list item:Gamma"],
+    );
+    assert.equal(comboSnap.refTargets.get("@u1")?.triggerPath, "/app/combo/toggle");
+
+    const readOut = buildDesktopReadText(root, []);
+    assert.ok(readOut.text.startsWith("[Dialog / Alert]\n确认保存配置？"));
+    assert.ok(readOut.text.includes("系统设置"));
+    assert.ok(readOut.text.includes("Username: larch"));
+    assert.ok(!readOut.text.includes("***"));
+  });
+
+  it("validates @uN refs and rejects browser @eN refs with an actionable message", () => {
+    assert.equal(normalizeUiRef("@u12"), "@u12");
+    assert.equal(normalizeUiRef("u4"), "@u4");
+    assert.throws(
+      () => normalizeUiRef("@e1"),
+      (e: unknown) =>
+        e instanceof DeskError && e.code === "INVALID_PARAMS" && /browser page ref/.test(e.message),
+    );
+    assert.throws(
+      () => normalizeUiRef(""),
+      (e: unknown) => e instanceof DeskError && e.code === "INVALID_PARAMS",
+    );
+  });
+
+  it("loads CLI --help cleanly under Node native TypeScript stripping and rejects missing flag operands", async () => {
+    const help = execFileSync(process.execPath, ["src/cli/desk.ts", "--help"], {
+      cwd: join(fileURLToPath(import.meta.url), "..", ".."),
+      encoding: "utf8",
+    });
+    assert.match(help, /win snap \[-i\]/);
+    assert.match(help, /win fill <@uN> <text>/);
+
+    await assert.rejects(
+      parseDesktopCommand(["click", "@u3", "--action"], { space: "s", mode: "workspace" }),
+      /Missing value for '--action'/,
+    );
+    await assert.rejects(
+      parseDesktopCommand(["wait", "--text"], { space: "s", mode: "workspace" }),
+      /Missing value for '--text'/,
+    );
+    await assert.rejects(
+      parseDesktopCommand(["wait", "--text", "--gone"], { space: "s", mode: "workspace" }),
+      /Missing value for '--text'/,
+    );
+    await assert.rejects(
+      parseDesktopCommand(["snap", "--max"], { space: "s", mode: "workspace" }),
+      /Missing value for '--max'/,
+    );
+    await assert.rejects(
+      parseDesktopCommand(["read", "--max", "abc"], { space: "s", mode: "workspace" }),
+      /Invalid numeric value 'abc' for '--max'/,
+    );
+    await assert.rejects(
+      parseDesktopCommand(["snap", "--win", "--allow-foreign"], { space: "s", mode: "workspace" }),
+      /Missing value for '--win'/,
+    );
+    await assert.rejects(
+      parseDesktopCommand(["shot", "--output"], { space: "s", mode: "workspace" }),
+      /Missing value for '--output'/,
+    );
+    await assert.rejects(
+      parseDesktopCommand(["shot", "--scale", "abc"], { space: "s", mode: "workspace" }),
+      /Invalid numeric value 'abc' for '--scale'/,
+    );
+    await assert.rejects(
+      parseDesktopCommand(["shot", "--full"], { space: "s", mode: "workspace" }),
+      /Unknown win shot option '--full'/,
+    );
+    assert.throws(() => parseGlobalFlags(["-s", "--json", "status"]), /Missing value for '-s'/);
+    const g = parseGlobalFlags(["-s", "alpha", "win", "fill", "@u1", "--", "--json"]);
+    assert.equal(g.space, "alpha");
+    assert.equal(g.json, false);
+    const fillJson = await parseDesktopCommand(g.rest.slice(1), { space: g.space, mode: g.mode });
+    assert.equal(fillJson.params.text, "--json");
+    const moveNeg = await parseDesktopCommand(
+      ["move", "--x", "-20", "--y", "-10"],
+      { space: "s", mode: "workspace" },
+    );
+    assert.deepEqual(moveNeg.params.move, [-20, -10]);
+    const fillNeg = await parseDesktopCommand(
+      ["fill", "@u5", "-10 items", "--submit"],
+      { space: "s", mode: "workspace" },
+    );
+    assert.equal(fillNeg.params.text, "-10 items");
+    assert.equal(fillNeg.params.submit, true);
+    const shotNegRegion = await parseDesktopCommand(
+      ["shot", "--region", "-1920,0 800x600"],
+      { space: "s", mode: "workspace" },
+    );
+    assert.equal(shotNegRegion.params.region, "-1920,0 800x600");
+    await assert.rejects(
+      parseDesktopCommand(["move", "--x", "-10abc", "--y", "0"], { space: "s", mode: "workspace" }),
+      /Invalid numeric value '-10abc' for '--x'/,
+    );
+    await assert.rejects(
+      parseDesktopCommand(["list", "-a"], { space: "s", mode: "workspace" }),
+      /Unknown win list option '-a'/,
+    );
+  });
+
+  it("enforces Python helper multi-window frame ownership isolation, ambiguity refusal, and exhaustive search_tree_match completeness", () => {
+    const pyCheck = execFileSync(
+      "python3",
+      [
+        "-c",
+        [
+          "import importlib.util, json, sys",
+          'spec = importlib.util.spec_from_file_location("atspi_helper", "src/hyprland/atspi-helper.py")',
+          "mod = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(mod)",
+          "",
+          "# 1. Claimed sibling frame must NEVER fall back to another window",
+          'w1 = {"winId": "w1", "title": "Human Doc", "size": [600, 400]}',
+          'w2 = {"winId": "w2", "title": "Claimed Doc", "size": [600, 400]}',
+          'f1 = {"name": "Human Doc", "role": "frame", "states": {"showing", "visible"}, "bounds": {"x": 0, "y": 0, "width": 600, "height": 400}, "busName": ":1.9"}',
+          'pop = {"name": "", "role": "popup menu", "states": {"showing", "visible"}, "bounds": {"x": 0, "y": 0, "width": 120, "height": 80}, "busName": ":1.9"}',
+          "res_missing, code_missing, _ = mod.match_target_frame_from_list(w2, [w1], [f1, pop])",
+          "",
+          "# 2. Indistinguishable multi-window tie must refuse with ATSPI_AMBIGUOUS_WINDOW",
+          'u1 = {"winId": "w1", "title": "Untitled", "size": [500, 400]}',
+          'u2 = {"winId": "w2", "title": "Untitled", "size": [500, 400]}',
+          'uf1 = {"name": "Untitled", "role": "frame", "states": {"showing", "visible"}, "bounds": {"x": 0, "y": 0, "width": 500, "height": 400}, "busName": ":1.9"}',
+          'uf2 = {"name": "Untitled", "role": "frame", "states": {"showing", "visible"}, "bounds": {"x": 0, "y": 0, "width": 500, "height": 400}, "busName": ":1.9"}',
+          "res_tie, code_tie, _ = mod.match_target_frame_from_list(u1, [u2], [uf1, uf2])",
+          "",
+          "# 3. Auxiliary popup must NOT attach to inactive sibling window",
+          'a1 = {"winId": "w1", "title": "Active Win", "size": [500, 400], "focused": True}',
+          'a2 = {"winId": "w2", "title": "Inactive Win", "size": [500, 400], "focused": False}',
+          'af1 = {"name": "Active Win", "role": "frame", "states": {"showing", "visible", "active"}, "bounds": {"x": 0, "y": 0, "width": 500, "height": 400}, "busName": ":1.9"}',
+          'af2 = {"name": "Inactive Win", "role": "frame", "states": {"showing", "visible"}, "bounds": {"x": 0, "y": 0, "width": 500, "height": 400}, "busName": ":1.9"}',
+          "res_active, _, _ = mod.match_target_frame_from_list(a1, [a2], [af1, af2, pop])",
+          "res_inactive, _, _ = mod.match_target_frame_from_list(a2, [a1], [af1, af2, pop])",
+          "",
+          "# 4. search_tree_match marks >250 child cap as incomplete when target is at index 251",
+          "class FakeState:",
+          "    def __init__(self, n): self.value_nick = n",
+          "class FakeStateSet:",
+          "    def __init__(self, sts): self._sts = [FakeState(s) for s in sts]",
+          "    def get_states(self): return self._sts",
+          "class FakeApp:",
+          "    bus_name = ':1.9'",
+          "class FakeAcc:",
+          "    def __init__(self, path, role, name, children=None):",
+          "        self.app = FakeApp(); self.path = path; self._role = role; self._name = name; self._ch = children or []",
+          "    def get_state_set(self): return FakeStateSet(['showing', 'visible'])",
+          "    def get_role_name(self): return self._role",
+          "    def get_name(self): return self._name",
+          "    def get_interfaces(self): return ['Accessible']",
+          "    def get_child_count(self): return len(self._ch)",
+          "    def get_child_at_index(self, i): return self._ch[i]",
+          "kids = [FakeAcc(f'/c/{i}', 'label', f'Item {i}') for i in range(252)]",
+          "kids[251] = FakeAcc('/c/251', 'label', 'TargetAt251')",
+          "big_root = FakeAcc('/root', 'frame', 'Big', kids)",
+          "hit_251, complete_251 = mod.search_tree_match([big_root], '', 'targetat251')",
+          "small_root = FakeAcc('/sroot', 'frame', 'Small', kids[:10])",
+          "hit_small, complete_small = mod.search_tree_match([small_root], '', 'targetat251')",
+          "",
+          "print(json.dumps({",
+          '    "missing_ok": res_missing is None and code_missing == "ATSPI_UNAVAILABLE",',
+          '    "tie_code": code_tie,',
+          '    "active_aux": len(res_active["aux"]),',
+          '    "inactive_aux": len(res_inactive["aux"]),',
+          '    "hit_251": hit_251,',
+          '    "complete_251": complete_251,',
+          '    "hit_small": hit_small,',
+          '    "complete_small": complete_small,',
+          "}))",
+        ].join("\n"),
+      ],
+      {
+        cwd: join(fileURLToPath(import.meta.url), "..", ".."),
+        encoding: "utf8",
+      },
+    );
+    const parsed = JSON.parse(pyCheck.trim()) as Record<string, unknown>;
+    assert.equal(parsed.missing_ok, true);
+    assert.equal(parsed.tie_code, "ATSPI_AMBIGUOUS_WINDOW");
+    assert.equal(parsed.active_aux, 1);
+    assert.equal(parsed.inactive_aux, 0);
+    assert.equal(parsed.hit_251, null);
+    assert.equal(parsed.complete_251, false);
+    assert.equal(parsed.hit_small, null);
+    assert.equal(parsed.complete_small, true);
+  });
+});
+
+describe("DeskCore Phase 2b AT-SPI refs, permissions, pause rules, actions, and semantic wait", () => {
+  it("uses daemon-wide monotonic @uN refs across windows, resolves owning window when winId is omitted, and cleans refs on window close", async () => {
+    const { core, backend, cleanup } = makeTestDeskCore();
+    try {
+      const hex = encodeSpaceHex("uistore");
+      const unit = `agent-desk-app-${hex}-m1.scope`;
+      backend.cgroups.set(6100, `0::/app.slice/${unit}`);
+      backend.clients = [
+        {
+          address: "0x6101",
+          stableId: "18000601",
+          pid: 6100,
+          class: "io.agentdesk.Multi",
+          title: "Main Form",
+          workspace: { id: -99, name: "special:agent" },
+          tags: ["agent-desk*"],
+        },
+        {
+          address: "0x6102",
+          stableId: "18000602",
+          pid: 6100,
+          class: "io.agentdesk.Multi",
+          title: "Confirm Modal",
+          workspace: { id: -99, name: "special:agent" },
+          floating: true,
+          tags: ["agent-desk*"],
+        },
+      ];
+
+      let mainExtraBtn = false;
+      const filledOnWin: Array<{ winTitle: string; path: string; text: string }> = [];
+
+      core.desktop.setAtspiRunner(async (req: AtspiHelperRequest) => {
+        if (req.op === "tree") {
+          if (req.target.title === "Main Form") {
+            const children = [
+              mkRawNode({
+                busName: ":1.88",
+                path: "/main/input",
+                role: "text",
+                name: "Query",
+                text: "",
+                states: ["editable", "sensitive", "showing", "visible"],
+                interfaces: ["Accessible", "Component", "EditableText", "Text"],
+              }),
+              mkRawNode({
+                busName: ":1.88",
+                path: "/main/open",
+                role: "button",
+                name: "Open Modal",
+                interfaces: ["Accessible", "Action", "Component"],
+                actions: ["click"],
+              }),
+            ];
+            if (mainExtraBtn) {
+              children.unshift(
+                mkRawNode({
+                  busName: ":1.88",
+                  path: "/main/newbtn",
+                  role: "button",
+                  name: "Inserted Top",
+                  interfaces: ["Accessible", "Action", "Component"],
+                  actions: ["click"],
+                }),
+              );
+            }
+            return {
+              ok: true,
+              busName: ":1.88",
+              toolkit: "GTK",
+              appPid: 6100,
+              truncated: false,
+              root: mkRawNode({ busName: ":1.88", path: "/main", role: "frame", name: "Main Form", children }),
+            };
+          }
+          return {
+            ok: true,
+            busName: ":1.88",
+            toolkit: "GTK",
+            appPid: 6100,
+            truncated: false,
+            root: mkRawNode({
+              busName: ":1.88",
+              path: "/modal",
+              role: "dialog",
+              name: "Confirm Modal",
+              children: [
+                mkRawNode({
+                  busName: ":1.88",
+                  path: "/modal/ok",
+                  role: "button",
+                  name: "OK",
+                  interfaces: ["Accessible", "Action", "Component"],
+                  actions: ["click"],
+                }),
+              ],
+            }),
+          };
+        }
+        if (req.op === "fill") {
+          filledOnWin.push({ winTitle: req.target.title, path: req.node.path, text: req.text });
+          return {
+            ok: true,
+            outcome: "delivered",
+            via: "editable_text",
+            actualValue: req.text,
+            readyForReturn: req.submit,
+          };
+        }
+        if (req.op === "click") {
+          return { ok: true, outcome: "delivered", via: "action", action: "click" };
+        }
+        return { ok: true, results: [] };
+      });
+
+      const wins = (await core.invoke("desktop.windows", { space: "uistore" })) as {
+        windows: WindowInfo[];
+      };
+      const mainWin = wins.windows.find((w) => w.title === "Main Form")!;
+      const modalWin = wins.windows.find((w) => w.title === "Confirm Modal")!;
+      // Modal was discovered second, so it is currently activeInSpace!
+      assert.equal(modalWin.activeInSpace, true);
+
+      const sMain = (await core.invoke("desktop.snapshot", {
+        space: "uistore",
+        winId: mainWin.winId,
+        interactiveOnly: true,
+      })) as DesktopSnapshotResult;
+      assert.deepEqual(
+        sMain.refs.map((r) => r.ref),
+        ["@u1", "@u2"],
+      );
+
+      // Snapshotting modal allocates @u3 (daemon-wide counter, no @u1 collision!)
+      const sModal = (await core.invoke("desktop.snapshot", {
+        space: "uistore",
+        winId: modalWin.winId,
+        interactiveOnly: true,
+      })) as DesktopSnapshotResult;
+      assert.deepEqual(
+        sModal.refs.map((r) => r.ref),
+        ["@u3"],
+      );
+
+      // Filling @u1 WITHOUT passing winId targets Main Form even though Confirm Modal is activeWinId,
+      // and submit: true dispatches Return via send_key_state to Main Form's address!
+      const fillRes = (await core.invoke("desktop.fill", {
+        space: "uistore",
+        ref: "@u1",
+        text: "中文无焦点填表",
+        submit: true,
+      })) as DesktopFillResult;
+      assert.equal(fillRes.outcome, "delivered");
+      assert.equal(fillRes.winId, mainWin.winId);
+      assert.equal(fillRes.submitted, true);
+      assert.deepEqual(filledOnWin, [
+        { winTitle: "Main Form", path: "/main/input", text: "中文无焦点填表" },
+      ]);
+      assert.ok(backend.evalCalls.some((c) => c.includes("0x6101") && c.includes('"Return"')));
+
+      // Explicit mismatched winId refuses with STALE_REF
+      const mismatch = (await core.invoke("desktop.click", {
+        space: "uistore",
+        winId: modalWin.winId,
+        ref: "@u2",
+      })) as DesktopClickResult;
+      assert.equal(mismatch.outcome, "refused");
+      assert.equal(mismatch.code, "STALE_REF");
+
+      // Re-snapshotting Main Form keeps @u1/@u2 and assigns @u4 to newly inserted widget
+      mainExtraBtn = true;
+      const sMain2 = (await core.invoke("desktop.snapshot", {
+        space: "uistore",
+        winId: mainWin.winId,
+        interactiveOnly: true,
+      })) as DesktopSnapshotResult;
+      assert.equal(sMain2.refs.find((r) => r.name === "Inserted Top")?.ref, "@u4");
+      assert.equal(sMain2.refs.find((r) => r.name === "Query")?.ref, "@u1");
+      assert.equal(sMain2.refs.find((r) => r.name === "Open Modal")?.ref, "@u2");
+
+      // Closing modalWin immediately invalidates @u3 while keeping @u1/@u2 alive
+      backend.clients = backend.clients.filter((c) => c.stableId !== modalWin.stableId);
+      const staleModalClick = (await core.invoke("desktop.click", {
+        space: "uistore",
+        ref: "@u3",
+      })) as DesktopClickResult;
+      assert.equal(staleModalClick.outcome, "refused");
+      assert.equal(staleModalClick.code, "STALE_REF");
+
+      const liveMainClick = (await core.invoke("desktop.click", {
+        space: "uistore",
+        ref: "@u2",
+      })) as DesktopClickResult;
+      assert.equal(liveMainClick.outcome, "delivered");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("enforces AT-SPI read/write protection on Chrome & polkit, gates foreign reads on pause, and handles refusals & semantic wait", async () => {
+    const { core, backend, cleanup } = makeTestDeskCore();
+    try {
+      const hexA = encodeSpaceHex("alpha");
+      const hexB = encodeSpaceHex("beta");
+      backend.cgroups.set(7001, `0::/app.slice/agent-desk-app-${hexA}-a1.scope`);
+      backend.cgroups.set(7002, `0::/app.slice/agent-desk-app-${hexB}-b1.scope`);
+      backend.clients = [
+        {
+          address: "0x7001",
+          stableId: "18000701",
+          pid: 7001,
+          class: "io.agentdesk.Alpha",
+          title: "Alpha App",
+          workspace: { id: -99, name: "special:agent" },
+          tags: ["agent-desk*"],
+        },
+        {
+          address: "0x7002",
+          stableId: "18000702",
+          pid: 7002,
+          class: "io.agentdesk.Beta",
+          title: "Beta App",
+          workspace: { id: -99, name: "special:agent" },
+          tags: ["agent-desk*"],
+        },
+        {
+          address: "0x7003",
+          stableId: "18000703",
+          pid: 7003,
+          class: "folio",
+          title: "Human Notes",
+          workspace: { id: 1, name: "1" },
+        },
+        {
+          address: "0x7004",
+          stableId: "18000704",
+          pid: 7004,
+          class: "omarchy-agent-chrome",
+          title: "Shared Chrome",
+          workspace: { id: -99, name: "special:agent" },
+        },
+        {
+          address: "0x7005",
+          stableId: "18000705",
+          pid: 7005,
+          class: "hyprpolkitagent",
+          title: "Authenticate",
+          workspace: { id: 1, name: "1" },
+        },
+      ];
+
+      let waitPoll = 0;
+      core.desktop.setAtspiRunner(async (req: AtspiHelperRequest) => {
+        if (req.op === "tree") {
+          return {
+            ok: true,
+            busName: `:1.${req.target.pid}`,
+            toolkit: "GTK",
+            appPid: req.target.pid,
+            truncated: false,
+            root: mkRawNode({
+              busName: `:1.${req.target.pid}`,
+              path: "/root",
+              role: "frame",
+              name: req.target.title,
+              children: [
+                mkRawNode({
+                  busName: `:1.${req.target.pid}`,
+                  path: "/chk",
+                  role: "check box",
+                  name: "GtkCheck",
+                }),
+                mkRawNode({
+                  busName: `:1.${req.target.pid}`,
+                  path: "/lbl",
+                  role: "label",
+                  name: `Hello ${req.target.title}`,
+                  text: `Hello ${req.target.title}`,
+                }),
+              ],
+            }),
+          };
+        }
+        if (req.op === "click") {
+          return {
+            ok: true,
+            outcome: "refused",
+            code: "NO_ACTION",
+            detail: "GtkCheckButton exposes no AT-SPI action",
+          };
+        }
+        if (req.op === "fill") {
+          return {
+            ok: true,
+            outcome: "refused",
+            code: "VALUE_MISMATCH",
+            actualValue: "clamped",
+            detail: "Clamped to max length",
+          };
+        }
+        if (req.op === "wait_query") {
+          waitPoll++;
+          // Poll 1: simulate transient helper "unavailable" — gone=true MUST NOT false-succeed!
+          if (waitPoll === 1) {
+            return {
+              ok: true,
+              results: req.candidates.map((c) => ({ winId: c.winId, status: "unavailable" })),
+            };
+          }
+          // Poll 2: still matched
+          if (waitPoll === 2) {
+            return {
+              ok: true,
+              results: req.candidates.map((c) => ({
+                winId: c.winId,
+                status: "matched",
+                matched: { role: "dialog", name: "Loading" },
+              })),
+            };
+          }
+          // Poll 3: cleanly gone!
+          return {
+            ok: true,
+            results: req.candidates.map((c) => ({ winId: c.winId, status: "not_matched" })),
+          };
+        }
+        return { ok: false, code: "ATSPI_ERROR", message: "unexpected" };
+      });
+
+      const all = (await core.invoke("desktop.windows", { space: "alpha", all: true })) as {
+        windows: WindowInfo[];
+      };
+      const alphaWin = all.windows.find((w) => w.class === "io.agentdesk.Alpha")!;
+      const betaWin = all.windows.find((w) => w.class === "io.agentdesk.Beta")!;
+      const humanWin = all.windows.find((w) => w.class === "folio")!;
+      const chromeWin = all.windows.find((w) => w.class === "omarchy-agent-chrome")!;
+      const polkitWin = all.windows.find((w) => w.class === "hyprpolkitagent")!;
+
+      // Chrome and Polkit are blocked even for read-only snapshot / read / semantic wait!
+      for (const method of ["desktop.snapshot", "desktop.read"] as const) {
+        await assert.rejects(
+          core.invoke(method, { space: "alpha", winId: chromeWin.winId, allowForeign: true }),
+          (e: unknown) => e instanceof DeskError && e.code === "PROTECTED_BROWSER_WINDOW",
+        );
+        await assert.rejects(
+          core.invoke(method, { space: "alpha", winId: polkitWin.winId, allowForeign: true }),
+          (e: unknown) => e instanceof DeskError && e.code === "PROTECTED_WINDOW",
+        );
+      }
+      await assert.rejects(
+        core.invoke("desktop.wait", {
+          space: "alpha",
+          winId: chromeWin.winId,
+          text: "secret",
+          timeoutMs: 300,
+        }),
+        (e: unknown) => e instanceof DeskError && e.code === "PROTECTED_BROWSER_WINDOW",
+      );
+
+      // Other Space's window cannot be read without allowForeign
+      await assert.rejects(
+        core.invoke("desktop.read", { space: "alpha", winId: betaWin.winId }),
+        (e: unknown) => e instanceof DeskError && e.code === "WINDOW_OWNED_BY_OTHER_SPACE",
+      );
+
+      // Human window can be read without allowForeign, but blocks while paused (whereas own window reads immediately while paused)
+      const humanSnap = (await core.invoke("desktop.snapshot", {
+        space: "alpha",
+        winId: humanWin.winId,
+      })) as DesktopSnapshotResult;
+      assert.equal(humanSnap.refs.length, 1);
+
+      // Mutating human window via @uN without allowForeign is rejected even when winId is omitted!
+      await assert.rejects(
+        core.invoke("desktop.click", { space: "alpha", ref: humanSnap.refs[0].ref }),
+        (e: unknown) => e instanceof DeskError && e.code === "FOREIGN_WINDOW_DENIED",
+      );
+
+      // Non-string fill text rejected immediately
+      await assert.rejects(
+        core.invoke("desktop.fill", { space: "alpha", ref: humanSnap.refs[0].ref, text: 123 }),
+        (e: unknown) => e instanceof DeskError && e.code === "INVALID_PARAMS",
+      );
+
+      // Pause behavior: own-Space read succeeds while paused; foreign human read waits for resume
+      await core.invoke("human.pause", { reason: "Takeover" });
+      const ownRead = (await core.invoke("desktop.read", {
+        space: "alpha",
+        winId: alphaWin.winId,
+      })) as DesktopReadResult;
+      assert.match(ownRead.text, /Hello Alpha App/);
+
+      let humanReadDone = false;
+      const pendingHumanRead = core
+        .invoke("desktop.read", { space: "alpha", winId: humanWin.winId })
+        .then(() => {
+          humanReadDone = true;
+        });
+      await sleep(50);
+      assert.equal(humanReadDone, false);
+      await core.invoke("human.resume", {});
+      await pendingHumanRead;
+      assert.equal(humanReadDone, true);
+
+      // Structured refusals (NO_ACTION, VALUE_MISMATCH)
+      const ownSnap = (await core.invoke("desktop.snapshot", {
+        space: "alpha",
+        winId: alphaWin.winId,
+      })) as DesktopSnapshotResult;
+      const noAct = (await core.invoke("desktop.click", {
+        space: "alpha",
+        ref: ownSnap.refs[0].ref,
+      })) as DesktopClickResult;
+      assert.equal(noAct.outcome, "refused");
+      assert.equal(noAct.code, "NO_ACTION");
+
+      const valMismatch = (await core.invoke("desktop.fill", {
+        space: "alpha",
+        ref: ownSnap.refs[0].ref,
+        text: "too-long",
+      })) as DesktopFillResult;
+      assert.equal(valMismatch.outcome, "refused");
+      assert.equal(valMismatch.code, "VALUE_MISMATCH");
+      assert.equal(valMismatch.actualValue, "clamped");
+
+      // Semantic wait(gone=true) ignores poll 1 ("unavailable") and poll 2 ("matched"), succeeding on poll 3 ("not_matched")
+      const waitGone = (await core.invoke("desktop.wait", {
+        space: "alpha",
+        winId: alphaWin.winId,
+        role: "dialog",
+        text: "Loading",
+        gone: true,
+        timeoutMs: 3000,
+      })) as { outcome: string };
+      assert.equal(waitGone.outcome, "delivered");
+      assert.equal(waitPoll, 3);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("evicts old @uN when a virtualized path recycles on re-snapshot, re-authorizes foreign reads after pause, honors long read budgets, and cancels post-fill Return on abort", async () => {
+    const { core, backend, cleanup } = makeTestDeskCore();
+    try {
+      const hexA = encodeSpaceHex("alpha");
+      backend.cgroups.set(7101, `0::/app.slice/agent-desk-app-${hexA}-v1.scope`);
+      backend.clients = [
+        {
+          address: "0x7101",
+          stableId: "18000711",
+          pid: 7101,
+          class: "io.agentdesk.ListApp",
+          title: "ListApp",
+          workspace: { id: -99, name: "special:agent" },
+          tags: ["agent-desk*"],
+        },
+        {
+          address: "0x7102",
+          stableId: "18000712",
+          pid: 7102,
+          class: "folio",
+          title: "HumanDoc",
+          workspace: { id: 1, name: "1" },
+        },
+      ];
+
+      let currentRowLabel = "Row   Alpha";
+      const longDoc = "长文本段落".repeat(1700); // 8,500 chars (> 4,000, < 16,000)
+      let seenMaxTextChars = 0;
+      const ac = new AbortController();
+      let abortDuringFill = false;
+      const fillNodesSeen: Array<{ expectedName: string; checkName: boolean }> = [];
+
+      core.desktop.setAtspiRunner(async (req: AtspiHelperRequest) => {
+        if (req.op === "tree") {
+          seenMaxTextChars = req.maxTextChars ?? 4000;
+          return {
+            ok: true,
+            busName: ":1.91",
+            toolkit: "Qt",
+            appPid: req.target.pid,
+            truncated: seenMaxTextChars < longDoc.length,
+            root: mkRawNode({
+              busName: ":1.91",
+              path: "/root",
+              role: "frame",
+              name: req.target.title,
+              children: [
+                mkRawNode({
+                  busName: ":1.91",
+                  path: "/list/recycled_cell",
+                  role: "table cell",
+                  name: currentRowLabel,
+                  states: ["editable", "selectable", "sensitive", "showing", "visible"],
+                  interfaces: ["Accessible", "Component", "EditableText", "Text"],
+                }),
+                mkRawNode({
+                  busName: ":1.91",
+                  path: "/doc",
+                  role: "document text",
+                  name: "Body",
+                  text: longDoc.slice(0, seenMaxTextChars),
+                }),
+              ],
+            }),
+          };
+        }
+        if (req.op === "fill") {
+          fillNodesSeen.push({
+            expectedName: req.node.expectedName,
+            checkName: req.node.checkName,
+          });
+          if (abortDuringFill) {
+            ac.abort();
+          }
+          return {
+            ok: true,
+            outcome: "delivered",
+            via: "editable_text",
+            actualValue: req.text,
+            readyForReturn: true,
+          };
+        }
+        if (req.op === "wait_query") {
+          await sleep(60);
+          return {
+            ok: true,
+            results: req.candidates.map((c) => ({ winId: c.winId, status: "incomplete" })),
+          };
+        }
+        return { ok: true, outcome: "delivered", via: "selection", action: "select" };
+      });
+
+      const all = (await core.invoke("desktop.windows", { space: "alpha", all: true })) as {
+        windows: WindowInfo[];
+      };
+      const ownWin = all.windows.find((w) => w.class === "io.agentdesk.ListApp")!;
+      const humanWin = all.windows.find((w) => w.class === "folio")!;
+
+      // 1. Virtualized path recycling across re-snapshots invalidates old @uN instead of retargeting!
+      const s1 = (await core.invoke("desktop.snapshot", {
+        space: "alpha",
+        winId: ownWin.winId,
+        interactiveOnly: true,
+      })) as DesktopSnapshotResult;
+      const oldRef = s1.refs[0].ref;
+      assert.equal(s1.refs[0].name, "Row Alpha");
+
+      currentRowLabel = "Row Beta";
+      const s2 = (await core.invoke("desktop.snapshot", {
+        space: "alpha",
+        winId: ownWin.winId,
+        interactiveOnly: true,
+      })) as DesktopSnapshotResult;
+      const newRef = s2.refs[0].ref;
+      assert.notEqual(newRef, oldRef);
+
+      const staleOldClick = (await core.invoke("desktop.click", {
+        space: "alpha",
+        ref: oldRef,
+      })) as DesktopClickResult;
+      assert.equal(staleOldClick.outcome, "refused");
+      assert.equal(staleOldClick.code, "STALE_REF");
+
+      // 2. Fill on virtualized editable cell passes checkName + expectedName, and abort cancels Return!
+      abortDuringFill = true;
+      const evalCountBefore = backend.evalCalls.length;
+      await assert.rejects(
+        core.invoke(
+          "desktop.fill",
+          { space: "alpha", ref: newRef, text: "val", submit: true },
+          { signal: ac.signal },
+        ),
+        (e: unknown) => e instanceof DeskError && e.code === "CANCELLED",
+      );
+      assert.deepEqual(fillNodesSeen, [{ expectedName: "Row Beta", checkName: true }]);
+      assert.equal(backend.evalCalls.length, evalCountBefore, "aborted fill must not dispatch Return");
+
+      // 3. Long 8,500-char read with default 16,000 budget preserves full text with truncated: false
+      const fullRead = (await core.invoke("desktop.read", {
+        space: "alpha",
+        winId: ownWin.winId,
+      })) as DesktopReadResult;
+      assert.equal(fullRead.truncated, false);
+      assert.ok(fullRead.text.includes(longDoc));
+
+      // 4. Paused foreign read re-authorizes after resume (if claimed by space 'beta' meanwhile, rejects!)
+      await core.invoke("human.pause", { reason: "Takeover" });
+      const pendingRead = core.invoke("desktop.read", {
+        space: "alpha",
+        winId: humanWin.winId,
+      });
+      await sleep(40);
+      // Suppose humanWin closes while paused:
+      backend.clients = backend.clients.filter((c) => c.stableId !== humanWin.stableId);
+      await core.invoke("human.resume", {});
+      await assert.rejects(
+        pendingRead,
+        (e: unknown) => e instanceof DeskError && e.code === "WINDOW_NOT_FOUND",
+      );
+
+      // 5. Semantic wait(gone=true) does not false-succeed on "incomplete" and respects short timeoutMs budget
+      const t0 = Date.now();
+      const shortWait = (await core.invoke("desktop.wait", {
+        space: "alpha",
+        winId: ownWin.winId,
+        text: "still-here",
+        gone: true,
+        timeoutMs: 140,
+      })) as { outcome: string; code?: string };
+      const elapsed = Date.now() - t0;
+      assert.equal(shortWait.outcome, "refused");
+      assert.equal(shortWait.code, "WAIT_TIMEOUT");
+      assert.ok(elapsed < 600, `expected bounded wait budget, got ${elapsed}ms`);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("enforces protected/pause/cross-Space rules on desktop.shot, desktop.clipboard(get), desktop.wait(winId), initialSync transient retry, dialog-closing focus restore, CRLF/space input, launch-helper, and Python click/fill helpers", async () => {
+    const { core, backend, dir, cleanup } = makeTestDeskCore();
+    try {
+      const hexA = encodeSpaceHex("alpha");
+      const hexB = encodeSpaceHex("beta");
+      const unitA = `agent-desk-app-${hexA}-s1.scope`;
+      const unitB = `agent-desk-app-${hexB}-s2.scope`;
+      backend.cgroups.set(8101, `0::/app.slice/${unitA}`);
+      backend.cgroups.set(8102, `0::/app.slice/${unitB}`);
+      backend.clients = [
+        {
+          address: "0x8100",
+          stableId: "18000810",
+          pid: 8100,
+          class: "foot",
+          title: "UserTerm",
+          workspace: { id: 1, name: "1" },
+        },
+        {
+          address: "0x8101",
+          stableId: "18000811",
+          pid: 8101,
+          class: "io.agentdesk.Alpha",
+          title: "AlphaMovedByHuman",
+          workspace: { id: 2, name: "2" }, // pre-existing on workspace 2 before initial sync
+          tags: ["agent-desk*"],
+        },
+        {
+          address: "0x8102",
+          stableId: "18000812",
+          pid: 8102,
+          class: "io.agentdesk.Beta",
+          title: "BetaDialog",
+          workspace: { id: -99, name: "special:agent" },
+          tags: ["agent-desk*"],
+        },
+        {
+          address: "0x8103",
+          stableId: "18000813",
+          pid: 8103,
+          class: "omarchy-agent-chrome",
+          title: "Chrome",
+          workspace: { id: -99, name: "special:agent" },
+        },
+        {
+          address: "0x8104",
+          stableId: "18000814",
+          pid: 8104,
+          class: "hyprpolkitagent",
+          title: "Auth",
+          workspace: { id: 1, name: "1" },
+        },
+      ];
+      backend.activeStableId = "18000810";
+
+      // #9: Transient initial sync failure must NOT mark initialSyncDone=true or yank user-moved windows on retry
+      backend.failNextClientsOnce = true;
+      await assert.rejects(core.desktop.syncWindows(), /Transient hyprctl clients timeout/);
+      const allRes = (await core.invoke("desktop.windows", { space: "alpha", all: true })) as {
+        windows: WindowInfo[];
+      };
+      assert.equal(
+        backend.evalCalls.filter((c) => c.includes("+agent-desk")).length,
+        0,
+        "retry after failed initial sync must still skip re-homing pre-existing windows",
+      );
+
+      const userWin = allRes.windows.find((w) => w.class === "foot")!;
+      const alphaWin = allRes.windows.find((w) => w.class === "io.agentdesk.Alpha")!;
+      const betaWin = allRes.windows.find((w) => w.class === "io.agentdesk.Beta")!;
+      const chromeWin = allRes.windows.find((w) => w.class === "omarchy-agent-chrome")!;
+      const polkitWin = allRes.windows.find((w) => w.class === "hyprpolkitagent")!;
+
+      // #1: desktop.shot blocks protected Chrome & polkit windows, and re-authorizes foreign windows after pause
+      await assert.rejects(
+        core.invoke("desktop.shot", { space: "alpha", winId: chromeWin.winId }),
+        (e: unknown) => e instanceof DeskError && e.code === "PROTECTED_BROWSER_WINDOW",
+      );
+      await assert.rejects(
+        core.invoke("desktop.shot", { space: "alpha", winId: polkitWin.winId, allowForeign: true }),
+        (e: unknown) => e instanceof DeskError && e.code === "PROTECTED_WINDOW",
+      );
+
+      await core.invoke("human.pause", { reason: "2FA" });
+      const pendingShot = core.invoke("desktop.shot", { space: "alpha", winId: userWin.winId });
+      // #2: desktop.clipboard(get) must also wait while paused
+      backend.clipboardTypes = ["text/plain;charset=utf-8"];
+      backend.clipboardText = "otp-654321";
+      let clipResolved = false;
+      const pendingClip = core
+        .invoke("desktop.clipboard", { space: "alpha", action: "get" })
+        .then((r) => {
+          clipResolved = true;
+          return r;
+        });
+      await sleep(40);
+      assert.equal(clipResolved, false, "clipboard get must block during human pause");
+
+      // Suppose userWin closes while paused before resume:
+      backend.clients = backend.clients.filter((c) => c.stableId !== userWin.stableId);
+      await core.invoke("human.resume", {});
+      await assert.rejects(
+        pendingShot,
+        (e: unknown) => e instanceof DeskError && e.code === "WINDOW_NOT_FOUND",
+      );
+      const clipOut = (await pendingClip) as { text: string };
+      assert.equal(clipOut.text, "otp-654321");
+
+      // #4: desktop.wait with another Space's winId rejects with WINDOW_OWNED_BY_OTHER_SPACE (even with gone: true)
+      await assert.rejects(
+        core.invoke("desktop.wait", { space: "alpha", winId: betaWin.winId, gone: true }),
+        (e: unknown) => e instanceof DeskError && e.code === "WINDOW_OWNED_BY_OTHER_SPACE",
+      );
+
+      // #8: desktop.key(" ") & "Ctrl+ ", and desktop.type with CRLF ASCII in background zero-focus mode
+      const spaceKeyRes = (await core.invoke("desktop.key", {
+        space: "alpha",
+        winId: alphaWin.winId,
+        key: " ",
+      })) as { outcome: string; key: string };
+      assert.equal(spaceKeyRes.outcome, "delivered");
+      assert.equal(spaceKeyRes.key, "space");
+
+      const ctrlSpaceRes = (await core.invoke("desktop.key", {
+        space: "alpha",
+        winId: alphaWin.winId,
+        key: "Ctrl+ ",
+      })) as { outcome: string; key: string };
+      assert.equal(ctrlSpaceRes.key, "CTRL+space");
+
+      const evalBeforeType = backend.evalCalls.length;
+      const crlfRes = (await core.invoke("desktop.type", {
+        space: "alpha",
+        winId: alphaWin.winId,
+        text: "a\r\nb",
+      })) as { outcome: string; method: string };
+      assert.equal(crlfRes.outcome, "delivered");
+      assert.equal(crlfRes.method, "send_key_state");
+      const batchLua = backend.evalCalls.slice(evalBeforeType).join("\n");
+      assert.equal(
+        (batchLua.match(/key = "Return", state = "down"/g) || []).length,
+        1,
+        "a\\r\\nb must dispatch a single Return key-down, not double Return",
+      );
+
+      // #3: desktop.type(..., { focus: true, submit: true }) restores special:agent & prior window even when Return closes dialog
+      // Remove chromeWin temporarily so betaWin is the ONLY window in special:agent (exercises close_special_on_empty = true + empty activeStableId)
+      backend.clients = backend.clients.filter((c) => c.stableId !== chromeWin.stableId);
+      backend.clients.push({
+        address: "0x8199",
+        stableId: "18000899",
+        pid: 8199,
+        class: "foot",
+        title: "ForegroundUser",
+        workspace: { id: 1, name: "1" },
+      });
+      backend.activeStableId = "18000899";
+      backend.specialVisible = false;
+      backend.closeTargetOnWtypeReturn = true;
+      const focusedSubmit = (await core.invoke("desktop.type", {
+        space: "beta",
+        winId: betaWin.winId,
+        text: "保存",
+        focus: true,
+        submit: true,
+      })) as { outcome: string };
+      assert.equal(focusedSubmit.outcome, "delivered");
+      assert.equal(backend.specialVisible, false, "special:agent must close after target dialog closes on submit");
+      assert.equal(backend.activeStableId, "18000899", "prior user active window must be restored even when close_special_on_empty hid special:agent");
+
+      // #10a: Direct launch-helper.ts execution (spec unlink, failure status + stderr tail, sentinel detachment)
+      const helperPath = join(fileURLToPath(import.meta.url), "..", "..", "src", "hyprland", "launch-helper.ts");
+      const specFail = join(dir, "fail.spec.json");
+      const statusFail = join(dir, "fail.status.json");
+      const waitingFail = join(dir, "fail.waiting");
+      writeFileSync(
+        specFail,
+        JSON.stringify({
+          cmd: process.execPath,
+          args: ["-e", 'process.stderr.write("fatal-gui-init\\n"); process.exit(7);'],
+        }),
+      );
+      writeFileSync(waitingFail, "");
+      const rFail = spawnSync(process.execPath, [helperPath, specFail, statusFail, waitingFail], {
+        encoding: "utf8",
+      });
+      assert.equal(rFail.status, 7);
+      assert.equal(existsSync(specFail), false, "launch-helper must unlink spec.json immediately");
+      const writtenStatus = JSON.parse(readFileSync(statusFail, "utf8")) as {
+        exitCode: number;
+        tail: string;
+      };
+      assert.equal(writtenStatus.exitCode, 7);
+      assert.match(writtenStatus.tail, /fatal-gui-init/);
+
+      const specDetached = join(dir, "ok.spec.json");
+      const statusDetached = join(dir, "ok.status.json");
+      const waitingDetached = join(dir, "ok.waiting"); // intentionally NOT created
+      writeFileSync(
+        specDetached,
+        JSON.stringify({
+          cmd: process.execPath,
+          args: ["-e", 'console.log("noisy-output"); process.exit(0);'],
+        }),
+      );
+      const rOk = spawnSync(process.execPath, [helperPath, specDetached, statusDetached, waitingDetached]);
+      assert.equal(rOk.status, 0);
+      assert.equal(existsSync(statusDetached), false, "no status file written once waiting sentinel is gone");
+
+      // #10b: Direct Python unit test for validate_live_node, click_validated_node, fill_numeric_value, fill_editable_text
+      const pyActions = execFileSync(
+        "python3",
+        [
+          "-c",
+          [
+            "import importlib.util, json",
+            'spec = importlib.util.spec_from_file_location("atspi_helper", "src/hyprland/atspi-helper.py")',
+            "mod = importlib.util.module_from_spec(spec)",
+            "spec.loader.exec_module(mod)",
+            "",
+            "class FakeState:",
+            "    def __init__(self, n): self.value_nick = n",
+            "class FakeStateSet:",
+            "    def __init__(self, sts): self._sts = [FakeState(s) for s in sts]",
+            "    def get_states(self): return self._sts",
+            "class FakeApp:",
+            "    bus_name = ':1.55'",
+            "class FakeWidget:",
+            "    def __init__(self, path, role, name='', states=None, ifcs=None, actions=None, text='', val=None, clamp=None, can_focus=False, parent=None, idx=0, children=None):",
+            "        self.app = FakeApp(); self.path = path; self._role = role; self._name = name",
+            "        self.states = set(states or ['showing', 'visible', 'sensitive'])",
+            "        self.ifcs = list(ifcs or ['Accessible', 'Component'])",
+            "        self.actions = list(actions or [])",
+            "        self.text = text; self.val = val; self.clamp = clamp; self.can_focus = can_focus",
+            "        self.parent = parent; self.idx = idx; self.children = list(children or [])",
+            "        self.last_insert_len = None; self.clicked = []",
+            "    def get_state_set(self): return FakeStateSet(self.states)",
+            "    def get_role_name(self): return self._role",
+            "    def get_name(self): return self._name",
+            "    def get_interfaces(self): return self.ifcs",
+            "    def get_child_count(self): return len(self.children)",
+            "    def get_child_at_index(self, i): return self.children[i]",
+            "    def get_parent(self): return self.parent",
+            "    def get_index_in_parent(self): return self.idx",
+            "",
+            "# Monkeypatch Atspi class methods onto FakeWidget state",
+            "mod.Atspi.Action.get_n_actions = lambda a: len(a.actions)",
+            "mod.Atspi.Action.get_action_name = lambda a, i: a.actions[i]",
+            "def fake_do_action(a, i):",
+            "    a.clicked.append(a.actions[i])",
+            "    return True",
+            "mod.Atspi.Action.do_action = fake_do_action",
+            "def fake_grab_focus(a):",
+            "    if a.can_focus: a.states.add('focused'); return True",
+            "    return False",
+            "mod.Atspi.Component.grab_focus = fake_grab_focus",
+            "def fake_select_child(p, idx):",
+            "    p.children[idx].states.add('selected'); return True",
+            "mod.Atspi.Selection.select_child = fake_select_child",
+            "mod.Atspi.Value.get_current_value = lambda a: a.val[0]",
+            "mod.Atspi.Value.get_minimum_value = lambda a: a.val[1]",
+            "mod.Atspi.Value.get_maximum_value = lambda a: a.val[2]",
+            "def fake_set_val(a, v):",
+            "    a.val[0] = a.clamp if a.clamp is not None else v",
+            "mod.Atspi.Value.set_current_value = fake_set_val",
+            "mod.Atspi.Text.get_character_count = lambda a: len(a.text)",
+            "mod.Atspi.Text.get_text = lambda a, s, e: a.text[s:e]",
+            "def fake_set_text(a, t): a.text = t; return True",
+            "def fake_insert_text(a, pos, t, length):",
+            "    a.last_insert_len = length",
+            "    a.text = a.text[:pos] + t + a.text[pos:]",
+            "    return True",
+            "mod.Atspi.EditableText.set_text_contents = fake_set_text",
+            "mod.Atspi.EditableText.insert_text = fake_insert_text",
+            "",
+            "# 1. validate_live_node: DISABLED vs virtualized STALE_REF",
+            "dis_btn = FakeWidget('/btn', 'button', 'Run', states=['showing', 'visible'])",
+            "vrow = FakeWidget('/row', 'list item', 'Row B', states=['showing', 'visible', 'sensitive'])",
+            "root = FakeWidget('/root', 'frame', 'App', children=[dis_btn, vrow])",
+            "resolved = {'primary': {'acc': root, 'busName': ':1.55'}, 'aux': []}",
+            "_, c_dis, _ = mod.validate_live_node(resolved, {'busName': ':1.55', 'path': '/btn', 'expectedRole': 'button'})",
+            "_, c_stale, _ = mod.validate_live_node(resolved, {'busName': ':1.55', 'path': '/row', 'expectedRole': 'list item', 'expectedName': 'Row A', 'checkName': True})",
+            "",
+            "# 2. click_validated_node: composite triggerPath, Selection tab, and editable text NO_ACTION",
+            "inner_tgl = FakeWidget('/dd/tgl', 'toggle button', 'Beta', ifcs=['Action'], actions=['click'])",
+            "combo = FakeWidget('/dd', 'combo box', 'Beta', children=[inner_tgl])",
+            "r_combo = mod.click_validated_node(combo, combo.states, {'busName': ':1.55', 'path': '/dd', 'triggerPath': '/dd/tgl'})",
+            "tab_bar = FakeWidget('/tabs', 'page tab list', ifcs=['Selection'])",
+            "tab2 = FakeWidget('/tabs/2', 'page tab', 'Two', states=['showing', 'visible', 'sensitive', 'selectable'], parent=tab_bar, idx=0)",
+            "tab_bar.children = [tab2]",
+            "r_tab = mod.click_validated_node(tab2, tab2.states, {'busName': ':1.55', 'path': '/tabs/2'})",
+            "entry_no_act = FakeWidget('/e', 'text', 'User', states=['showing', 'visible', 'sensitive', 'editable'], ifcs=['Action', 'EditableText', 'Text'], actions=['activate'])",
+            "r_no_act = mod.click_validated_node(entry_no_act, entry_no_act.states, {'busName': ':1.55', 'path': '/e'})",
+            "",
+            "# 3. fill_numeric_value: out-of-range INVALID_VALUE & clamped VALUE_MISMATCH",
+            "spin = FakeWidget('/sp', 'spin button', ifcs=['Value'], val=[10.0, 0.0, 100.0])",
+            "r_range = mod.fill_numeric_value(spin, 'spin button', spin.ifcs, False, '150', '150', False)",
+            "spin_clamp = FakeWidget('/sp2', 'slider', ifcs=['Value'], val=[10.0, 0.0, 100.0], clamp=50.0)",
+            "r_clamp = mod.fill_numeric_value(spin_clamp, 'slider', spin_clamp.ifcs, False, '55', '55', False)",
+            "",
+            "# 4. fill_editable_text: pre-write SUBMIT_UNAVAILABLE leaves text untouched; Qt UTF-16 vs GTK UTF-8 append",
+            "gtk_e = FakeWidget('/ge', 'text', text='keep-me', states=['showing', 'visible', 'sensitive', 'editable'], ifcs=['Component', 'EditableText', 'Text'], can_focus=False)",
+            "r_sub_refused = mod.fill_editable_text(gtk_e, gtk_e.states, 'text', gtk_e.ifcs, False, 'overwrite', True, True)",
+            "untouched_text = gtk_e.text",
+            "r_gtk_app = mod.fill_editable_text(gtk_e, gtk_e.states, 'text', gtk_e.ifcs, False, '中文🚀', False, False)",
+            "qt_e = FakeWidget('/qe', 'text', text='Hi:', states=['showing', 'visible', 'sensitive', 'editable'], ifcs=['Component', 'EditableText', 'Text'], can_focus=True)",
+            "r_qt_app = mod.fill_editable_text(qt_e, qt_e.states, 'text', qt_e.ifcs, True, '中文🚀', False, True)",
+            "",
+            "print(json.dumps({",
+            "    'c_dis': c_dis, 'c_stale': c_stale,",
+            "    'combo_act': r_combo.get('action'), 'tab_via': r_tab.get('via'), 'no_act': r_no_act.get('code'),",
+            "    'range_code': r_range.get('code'), 'clamp_code': r_clamp.get('code'),",
+            "    'sub_code': r_sub_refused.get('code'), 'untouched': untouched_text,",
+            "    'gtk_len': gtk_e.last_insert_len, 'qt_len': qt_e.last_insert_len, 'qt_ready': r_qt_app.get('readyForReturn'),",
+            "}))",
+          ].join("\n"),
+        ],
+        {
+          cwd: join(fileURLToPath(import.meta.url), "..", ".."),
+          encoding: "utf8",
+        },
+      );
+      const pyOut = JSON.parse(pyActions.trim()) as Record<string, unknown>;
+      assert.equal(pyOut.c_dis, "DISABLED");
+      assert.equal(pyOut.c_stale, "STALE_REF");
+      assert.equal(pyOut.combo_act, "click");
+      assert.equal(pyOut.tab_via, "selection");
+      assert.equal(pyOut.no_act, "NO_ACTION");
+      assert.equal(pyOut.range_code, "INVALID_VALUE");
+      assert.equal(pyOut.clamp_code, "VALUE_MISMATCH");
+      assert.equal(pyOut.sub_code, "SUBMIT_UNAVAILABLE");
+      assert.equal(pyOut.untouched, "keep-me");
+      assert.equal(pyOut.gtk_len, Buffer.byteLength("中文🚀", "utf8")); // 10 UTF-8 bytes
+      assert.equal(pyOut.qt_len, "中文🚀".length); // 4 UTF-16 code units
+      assert.equal(pyOut.qt_ready, true);
+    } finally {
+      await cleanup();
+    }
+  });
+});
+
+describe("Live Hyprland special:agent Phase 2b AT-SPI GTK4 + Qt6 smoke test (opt-in via AGENT_DESK_LIVE=1)", () => {
+  it(
+    "performs zero-focus-theft AT-SPI snapshot, read, @uN click, Selection tab switch, Chinese/Emoji/SpinButton/Password fill, and secondary dialog containment across GTK4 and Qt6",
+    {
+      skip: !(
+        process.env.HYPRLAND_INSTANCE_SIGNATURE && process.env.AGENT_DESK_LIVE === "1"
+      ),
+    },
+    async () => {
+      const liveSpace = `live2b-${process.pid}-${Date.now().toString(36)}`;
+      const dir = mkdtempSync(join(tmpdir(), "agent-desk-live-2b-"));
+      const gtkScript = join(dir, "smoke_2b_gtk4.py");
+      const qtScript = join(dir, "smoke_2b_qt6.qml");
+      const statePath = join(dir, "gtk_state.json");
+
+      writeFileSync(
+        gtkScript,
+        [
+          "import json, sys, gi",
+          'gi.require_version("Gtk", "4.0")',
+          "from gi.repository import Gtk, GLib",
+          "state_path = sys.argv[1]",
+          "dialogs = []",
+          'state = {"entry": "", "submitted": False, "notes": "", "spin": 10.0, "switched": False, "clicks": 0, "tab": 0, "confirmed": False}',
+          "def dump():",
+          '    with open(state_path, "w", encoding="utf-8") as f:',
+          "        json.dump(state, f, ensure_ascii=False)",
+          "def on_activate(app):",
+          '    win = Gtk.ApplicationWindow(application=app, title="Phase2bGtkMain")',
+          "    win.set_default_size(520, 460)",
+          "    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)",
+          "    win.set_child(box)",
+          '    box.append(Gtk.Label(label="欢迎进入 Phase 2b 语义桌面测试"))',
+          '    guard_btn = Gtk.Button(label="InitialFocusedBtn")',
+          '    guard_btn.connect("clicked", lambda _b: (state.__setitem__("clicks", state["clicks"] + 100), dump()))',
+          "    box.append(guard_btn)",
+          "    entry = Gtk.Entry()",
+          '    entry.update_property([Gtk.AccessibleProperty.LABEL], ["SearchQuery"])',
+          '    entry.connect("changed", lambda e: (state.__setitem__("entry", e.get_text()), dump()))',
+          '    entry.connect("activate", lambda e: (state.__setitem__("entry", e.get_text()), state.__setitem__("submitted", True), dump()))',
+          "    box.append(entry)",
+          "    pwd = Gtk.PasswordEntry()",
+          '    pwd.update_property([Gtk.AccessibleProperty.LABEL], ["ApiSecret"])',
+          '    pwd.set_text("init-secret")',
+          "    box.append(pwd)",
+          "    tv = Gtk.TextView()",
+          '    tv.update_property([Gtk.AccessibleProperty.LABEL], ["NotesBox"])',
+          "    buf = tv.get_buffer()",
+          '    buf.connect("changed", lambda b: (state.__setitem__("notes", b.get_text(*b.get_bounds(), False)), dump()))',
+          "    box.append(tv)",
+          "    spin = Gtk.SpinButton.new_with_range(0, 100, 1)",
+          "    spin.set_value(10)",
+          '    spin.update_property([Gtk.AccessibleProperty.LABEL], ["RetrySpin"])',
+          '    spin.connect("value-changed", lambda s: (state.__setitem__("spin", s.get_value()), dump()))',
+          "    box.append(spin)",
+          "    sw = Gtk.Switch()",
+          '    sw.update_property([Gtk.AccessibleProperty.LABEL], ["TurboSwitch"])',
+          '    sw.connect("notify::active", lambda s, _p: (state.__setitem__("switched", s.get_active()), dump()))',
+          "    box.append(sw)",
+          '    chk = Gtk.CheckButton(label="RawGtkCheck")',
+          "    box.append(chk)",
+          "    nb = Gtk.Notebook()",
+          '    nb.append_page(Gtk.Label(label="第一页内容"), Gtk.Label(label="TabOne"))',
+          '    nb.append_page(Gtk.Label(label="第二页内容"), Gtk.Label(label="TabTwo"))',
+          '    nb.connect("switch-page", lambda _n, _p, idx: (state.__setitem__("tab", int(idx)), dump()))',
+          "    box.append(nb)",
+          '    btn = Gtk.Button(label="RunTask")',
+          '    btn.connect("clicked", lambda _b: (state.__setitem__("clicks", state["clicks"] + 1), dump()))',
+          "    box.append(btn)",
+          '    dis = Gtk.Button(label="DisabledTask")',
+          "    dis.set_sensitive(False)",
+          "    box.append(dis)",
+          '    dlg_btn = Gtk.Button(label="OpenConfirmDialog")',
+          "    def open_dlg(_b):",
+          '        d = Gtk.Window(title="Phase2bConfirmDialog", transient_for=win, modal=True)',
+          "        d.set_default_size(320, 160)",
+          "        dbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)",
+          "        d.set_child(dbox)",
+          '        dbox.append(Gtk.Label(label="确认提交后台更改吗？"))',
+          '        ok = Gtk.Button(label="ConfirmNow")',
+          '        ok.connect("clicked", lambda _o: (state.__setitem__("confirmed", True), dump(), d.close()))',
+          "        dbox.append(ok)",
+          "        dialogs.append(d)",
+          "        d.present()",
+          '    dlg_btn.connect("clicked", open_dlg)',
+          "    box.append(dlg_btn)",
+          "    dump()",
+          "    win.present()",
+          "    guard_btn.grab_focus()",
+          "    GLib.timeout_add(30000, lambda: (app.quit(), False)[1])",
+          'app = Gtk.Application(application_id="io.agentdesk.Phase2bLiveGtk")',
+          'app.connect("activate", on_activate)',
+          "app.run([])",
+        ].join("\n"),
+      );
+
+      writeFileSync(
+        qtScript,
+        [
+          "import QtQuick",
+          "import QtQuick.Controls",
+          "ApplicationWindow {",
+          "    width: 420; height: 280; visible: true",
+          '    title: "Phase2bQtMain"',
+          "    Column {",
+          "        spacing: 8; padding: 10",
+          '        Label { id: statusLbl; text: "Qt待命"; Accessible.name: text }',
+          '        TextField { id: nameField; Accessible.name: "QtNameInput"; onAccepted: statusLbl.text = "Qt已提交:" + text }',
+          '        CheckBox { id: autoChk; text: "Qt自动保存" }',
+          '        Button { text: "Qt执行"; onClicked: statusLbl.text = "Qt结果:" + nameField.text + ":" + autoChk.checked }',
+          "    }",
+          "}",
+        ].join("\n"),
+      );
+
+      const core = new DeskCore({
+        ...loadConfig(),
+        workspaceCdpPort: 1,
+        ephemeralCdpPort: 1,
+        runtimeDir: dir,
+        dataDir: dir,
+        shotsDir: join(dir, "shots"),
+      });
+
+      const exec = core.desktop.getExec();
+      const snapSeat = async () => {
+        const active = JSON.parse((await exec.runFile("hyprctl", ["activewindow", "-j"])).stdout || "{}") as {
+          stableId?: string;
+        };
+        const mons = JSON.parse((await exec.runFile("hyprctl", ["monitors", "-j"])).stdout || "[]") as Array<{
+          specialWorkspace?: { name?: string };
+        }>;
+        return {
+          activeStableId: active.stableId || "",
+          specialVisible: mons.some((m) => m.specialWorkspace?.name === "special:agent"),
+        };
+      };
+
+      try {
+        const seatBefore = await snapSeat();
+        const launchedStableIds = new Set<string>();
+        const assertZeroFocusTheft = async (stage: string) => {
+          const cur = await snapSeat();
+          assert.ok(
+            !launchedStableIds.has(cur.activeStableId),
+            `background special:agent window stole active focus during ${stage}`,
+          );
+          if (!seatBefore.specialVisible) {
+            assert.equal(cur.specialVisible, false, `special:agent became visible during ${stage}`);
+          }
+        };
+
+        const gtkLaunch = (await core.invoke("desktop.launch", {
+          space: liveSpace,
+          cmd: "python3",
+          args: [gtkScript, statePath],
+          float: true,
+          size: [520, 460],
+        })) as { window: WindowInfo };
+        const gtkWinId = gtkLaunch.window.winId;
+        launchedStableIds.add(gtkLaunch.window.stableId);
+        await assertZeroFocusTheft("gtk launch");
+
+        // 1. Read visible Chinese text (passwords must not leak)
+        const read1 = (await core.invoke("desktop.read", {
+          space: liveSpace,
+          winId: gtkWinId,
+        })) as DesktopReadResult;
+        assert.match(read1.text, /欢迎进入 Phase 2b 语义桌面测试/);
+        assert.ok(!read1.text.includes("init-secret"));
+
+        // 2. Snapshot & @uN refs
+        const snap1 = (await core.invoke("desktop.snapshot", {
+          space: liveSpace,
+          winId: gtkWinId,
+          interactiveOnly: true,
+        })) as DesktopSnapshotResult;
+        const refByName = (nm: string) => snap1.refs.find((r) => r.name === nm)!;
+        assert.equal(refByName("ApiSecret").value, "***");
+        assert.equal(refByName("DisabledTask").disabled, true);
+
+        // 3. Zero-focus Chinese + Emoji fill, non-destructive append (clear=false), and GTK4 unfocused submit guard
+        const fill1 = (await core.invoke("desktop.fill", {
+          space: liveSpace,
+          ref: refByName("SearchQuery").ref,
+          text: "你好 Phase 2b 🚀",
+        })) as DesktopFillResult;
+        assert.equal(fill1.outcome, "delivered");
+
+        const fillAppend = (await core.invoke("desktop.fill", {
+          space: liveSpace,
+          ref: refByName("SearchQuery").ref,
+          text: " [已追加]",
+          clear: false,
+        })) as DesktopFillResult;
+        assert.equal(fillAppend.outcome, "delivered");
+
+        // Because InitialFocusedBtn holds GTK4 internal window focus and GTK4 does not expose
+        // Component.grab_focus or focused state on unfocused Wayland surfaces, submit: true must
+        // refuse BEFORE mutating the text with SUBMIT_UNAVAILABLE instead of half-writing or
+        // firing Return onto InitialFocusedBtn!
+        const gtkSubmitGuard = (await core.invoke("desktop.fill", {
+          space: liveSpace,
+          ref: refByName("SearchQuery").ref,
+          text: " [若被拒绝绝不写入]",
+          clear: false,
+          submit: true,
+        })) as DesktopFillResult;
+        assert.equal(gtkSubmitGuard.outcome, "refused");
+        assert.equal(gtkSubmitGuard.code, "SUBMIT_UNAVAILABLE");
+
+        // Password fill & append with Emoji
+        const pwdFill = (await core.invoke("desktop.fill", {
+          space: liveSpace,
+          ref: refByName("ApiSecret").ref,
+          text: "密文🔑",
+        })) as DesktopFillResult;
+        assert.equal(pwdFill.outcome, "delivered");
+        const pwdAppend = (await core.invoke("desktop.fill", {
+          space: liveSpace,
+          ref: refByName("ApiSecret").ref,
+          text: "99",
+          clear: false,
+        })) as DesktopFillResult;
+        assert.equal(pwdAppend.outcome, "delivered");
+
+        // Multi-line TextView fill & SUBMIT_UNAVAILABLE guard
+        const multiRefuse = (await core.invoke("desktop.fill", {
+          space: liveSpace,
+          ref: refByName("NotesBox").ref,
+          text: "不应提交",
+          submit: true,
+        })) as DesktopFillResult;
+        assert.equal(multiRefuse.outcome, "refused");
+        assert.equal(multiRefuse.code, "SUBMIT_UNAVAILABLE");
+
+        const notesFill = (await core.invoke("desktop.fill", {
+          space: liveSpace,
+          ref: refByName("NotesBox").ref,
+          text: "第一行中文备注\n第二行备注",
+        })) as DesktopFillResult;
+        assert.equal(notesFill.outcome, "delivered");
+
+        // SpinButton numeric Value path
+        const spinFill = (await core.invoke("desktop.fill", {
+          space: liveSpace,
+          ref: refByName("RetrySpin").ref,
+          text: "64",
+        })) as DesktopFillResult;
+        assert.equal(spinFill.outcome, "delivered");
+        assert.equal(spinFill.via, "value");
+
+        // 4. Clicks: DISABLED, NO_ACTION (Gtk.CheckButton), Switch toggle, Button click, Notebook Selection
+        const disClick = (await core.invoke("desktop.click", {
+          space: liveSpace,
+          ref: refByName("DisabledTask").ref,
+        })) as DesktopClickResult;
+        assert.equal(disClick.outcome, "refused");
+        assert.equal(disClick.code, "DISABLED");
+
+        const chkClick = (await core.invoke("desktop.click", {
+          space: liveSpace,
+          ref: refByName("RawGtkCheck").ref,
+        })) as DesktopClickResult;
+        assert.equal(chkClick.outcome, "refused");
+        assert.equal(chkClick.code, "NO_ACTION");
+
+        assert.equal(
+          ((await core.invoke("desktop.click", { space: liveSpace, ref: refByName("TurboSwitch").ref })) as DesktopClickResult)
+            .outcome,
+          "delivered",
+        );
+        assert.equal(
+          ((await core.invoke("desktop.click", { space: liveSpace, ref: refByName("RunTask").ref })) as DesktopClickResult)
+            .outcome,
+          "delivered",
+        );
+        const tabClick = (await core.invoke("desktop.click", {
+          space: liveSpace,
+          ref: refByName("TabTwo").ref,
+        })) as DesktopClickResult;
+        assert.equal(tabClick.outcome, "delivered");
+        assert.equal(tabClick.via, "selection");
+
+        // 5. Secondary modal dialog containment via hl.on("window.open") (verified directly against Hyprland
+        // without any DeskCore re-home eval!) + semantic desktop.wait
+        let rehomeEvalCount = 0;
+        const origRunFile = exec.runFile.bind(exec);
+        core.desktop.setExec({
+          ...exec,
+          async runFile(file, args, opts) {
+            if (file === "hyprctl" && args[0] === "eval" && (args[1] || "").includes('+agent-desk')) {
+              rehomeEvalCount++;
+            }
+            return await origRunFile(file, args, opts);
+          },
+        });
+
+        const openDlgRes = (await core.invoke("desktop.click", {
+          space: liveSpace,
+          ref: refByName("OpenConfirmDialog").ref,
+        })) as DesktopClickResult;
+        assert.equal(openDlgRes.outcome, "delivered");
+
+        const waitedDlg = (await core.invoke("desktop.wait", {
+          space: liveSpace,
+          titleContains: "Phase2bConfirmDialog",
+          text: "确认提交后台更改",
+          timeoutMs: 5000,
+        })) as { outcome: string; window?: WindowInfo };
+        assert.equal(waitedDlg.outcome, "delivered");
+        if (waitedDlg.window) launchedStableIds.add(waitedDlg.window.stableId);
+        await assertZeroFocusTheft("secondary dialog open");
+        assert.equal(waitedDlg.window?.workspace, "special:agent");
+        assert.ok(
+          waitedDlg.window?.tags.some((t) => t === "agent-desk" || t === "agent-desk*"),
+          "secondary dialog must carry +agent-desk tag from compositor hl.on('window.open') hook",
+        );
+        assert.equal(
+          rehomeEvalCount,
+          0,
+          "compositor hl.on('window.open') hook must pin secondary dialog directly with zero DeskCore re-homing",
+        );
+
+        const dlgSnap = (await core.invoke("desktop.snapshot", {
+          space: liveSpace,
+          winId: waitedDlg.window!.winId,
+          interactiveOnly: true,
+        })) as DesktopSnapshotResult;
+        const confirmBtn = dlgSnap.refs.find((r) => r.name === "ConfirmNow")!;
+        assert.ok(!snap1.refs.some((r) => r.ref === confirmBtn.ref), "daemon-wide @uN refs must never collide");
+
+        await core.invoke("desktop.click", { space: liveSpace, ref: confirmBtn.ref });
+        const dlgGone = (await core.invoke("desktop.wait", {
+          space: liveSpace,
+          winId: waitedDlg.window!.winId,
+          gone: true,
+          timeoutMs: 5000,
+        })) as { outcome: string };
+        assert.equal(dlgGone.outcome, "delivered");
+
+        await sleep(120);
+        const gtkState = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+        assert.equal(gtkState.entry, "你好 Phase 2b 🚀 [已追加]");
+        assert.equal(gtkState.submitted, false);
+        assert.equal(gtkState.notes, "第一行中文备注\n第二行备注");
+        assert.equal(gtkState.spin, 64);
+        assert.equal(gtkState.switched, true);
+        assert.equal(gtkState.clicks, 1, "InitialFocusedBtn (+100) must never have received a stray Return");
+        assert.equal(gtkState.tab, 1);
+        assert.equal(gtkState.confirmed, true);
+
+        // 6. Qt6 (qml6) end-to-end verification if qml6 is installed
+        const hasQml6 = await exec
+          .runFile("which", ["qml6"])
+          .then(() => true)
+          .catch(() => false);
+        if (hasQml6) {
+          const qtLaunch = (await core.invoke("desktop.launch", {
+            space: liveSpace,
+            cmd: "qml6",
+            args: [qtScript],
+            float: true,
+            size: [420, 280],
+          })) as { window: WindowInfo };
+          const qtWinId = qtLaunch.window.winId;
+          launchedStableIds.add(qtLaunch.window.stableId);
+          const qtSnap = (await core.invoke("desktop.snapshot", {
+            space: liveSpace,
+            winId: qtWinId,
+            interactiveOnly: true,
+          })) as DesktopSnapshotResult;
+          const qtInput = qtSnap.refs.find((r) => r.name === "QtNameInput")!;
+          const qtChk = qtSnap.refs.find((r) => r.name === "Qt自动保存")!;
+          const qtBtn = qtSnap.refs.find((r) => r.name === "Qt执行")!;
+
+          await core.invoke("desktop.fill", {
+            space: liveSpace,
+            ref: qtInput.ref,
+            text: "Qt6中文",
+          });
+          const qtAppend = (await core.invoke("desktop.fill", {
+            space: liveSpace,
+            ref: qtInput.ref,
+            text: "🎯",
+            clear: false,
+            submit: true,
+          })) as DesktopFillResult;
+          assert.equal(qtAppend.outcome, "delivered");
+          assert.equal(qtAppend.submitted, true);
+
+          await core.invoke("desktop.click", { space: liveSpace, ref: qtChk.ref });
+          await core.invoke("desktop.click", { space: liveSpace, ref: qtBtn.ref });
+
+          const qtWait = (await core.invoke("desktop.wait", {
+            space: liveSpace,
+            winId: qtWinId,
+            text: "Qt结果:Qt6中文🎯:true",
+            timeoutMs: 4000,
+          })) as { outcome: string };
+          assert.equal(qtWait.outcome, "delivered");
+        }
+
+        await assertZeroFocusTheft("all Phase 2b AT-SPI actions");
+      } finally {
+        await core.invoke("space.close", { space: liveSpace }).catch(() => {});
+        await core.shutdown();
         rmSync(dir, { recursive: true, force: true });
       }
     },

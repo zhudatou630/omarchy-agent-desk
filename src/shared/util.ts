@@ -1,7 +1,34 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { DeskError } from "./errors.ts";
+
+const SHOT_MAX_AGE_MS = 24 * 3_600_000;
 
 export function ensureDir(dir: string, mode = 0o700): void {
   mkdirSync(dir, { recursive: true, mode });
+}
+
+export function pruneOldShots(shotsDir: string): void {
+  const cutoff = Date.now() - SHOT_MAX_AGE_MS;
+  try {
+    for (const name of readdirSync(shotsDir)) {
+      // Only our own auto-named files (`<epochMs>-<label>.png`), in case shotsDir points at a user folder.
+      if (!/^\d{13}-[A-Za-z0-9._-]+\.png$/.test(name)) continue;
+      const file = join(shotsDir, name);
+      try {
+        if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
+      } catch {}
+    }
+  } catch {}
+}
+
+export function throwIfAborted(
+  signal?: AbortSignal,
+  message = "Operation cancelled before completion",
+): void {
+  if (signal?.aborted) {
+    throw new DeskError("CANCELLED", message);
+  }
 }
 
 export function sleep(ms: number): Promise<void> {

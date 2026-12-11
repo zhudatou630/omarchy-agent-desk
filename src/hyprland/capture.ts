@@ -1,11 +1,10 @@
-import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import type { DesktopShotResult, WindowInfo } from "../shared/protocol.ts";
 import { DeskError } from "../shared/errors.ts";
-import { ensureDir, errorMessage, sanitizeFilename, sleep } from "../shared/util.ts";
+import { ensureDir, errorMessage, pruneOldShots, sanitizeFilename, sleep } from "../shared/util.ts";
 import { defaultDesktopExec, type DesktopExec } from "./exec.ts";
 
-const SHOT_MAX_AGE_MS = 24 * 3_600_000;
 const REGION_RE = /^-?\d+,-?\d+\s+\d+x\d+$/;
 const TOPLEVEL_RETRY_DELAYS_MS = [100, 250, 500];
 
@@ -13,19 +12,6 @@ interface HyprMonitorInfo {
   name?: string;
   focused?: boolean;
   dpmsStatus?: boolean;
-}
-
-export function pruneOldDesktopShots(shotsDir: string): void {
-  const cutoff = Date.now() - SHOT_MAX_AGE_MS;
-  try {
-    for (const name of readdirSync(shotsDir)) {
-      if (!/^\d{13}-[A-Za-z0-9._-]+\.png$/.test(name)) continue;
-      const file = join(shotsDir, name);
-      try {
-        if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
-      } catch {}
-    }
-  } catch {}
 }
 
 async function getMonitorsAndAssertDpms(exec: DesktopExec): Promise<HyprMonitorInfo[]> {
@@ -127,7 +113,7 @@ export async function captureDesktopShot(
 
   ensureDir(shotsDir, 0o700);
   if (!opts.outPath) {
-    pruneOldDesktopShots(shotsDir);
+    pruneOldShots(shotsDir);
   } else {
     ensureDir(dirname(opts.outPath), 0o755);
   }

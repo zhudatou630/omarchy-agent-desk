@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import net from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { loadConfig } from "../shared/config.ts";
 import type { BrowserMode, RpcResponse } from "../shared/protocol.ts";
 import { errorMessage, sleep } from "../shared/util.ts";
@@ -153,7 +154,11 @@ Desktop commands (Wayland / Hyprland):
   wins [--all]                        List desktop windows in Space (or all desktop windows)
   win launch [--float] [--size WxH] [--cwd DIR] [--ime] [--no-wait] -- <cmd> [args...]
   win use <wN> [--claim] [--allow-foreign]
-  win wait [--win wN] [--class APP_ID] [--title SUBSTR] [--gone] [--all] [--timeout N]
+  win snap [-i] [--max N] [--win wN] [--allow-foreign]
+  win read [--max N] [--win wN] [--allow-foreign]
+  win click <@uN> [--action NAME] [--win wN] [--allow-foreign]
+  win fill <@uN> <text> [--no-clear] [--submit] [--win wN] [--allow-foreign]
+  win wait [--win wN] [--class APP_ID] [--title SUBSTR] [--text S] [--role R] [--gone] [--all] [--timeout N]
   win shot [out.png] [--win wN] [--output NAME] [--region "X,Y WxH"] [--scale N]
   win key <chord> [--win wN] [--allow-foreign]
   win type <text> [--win wN] [--submit] [--focus] [--allow-foreign]
@@ -183,7 +188,7 @@ interface ParsedGlobal {
   rest: string[];
 }
 
-function parseGlobalFlags(argv: string[]): ParsedGlobal {
+export function parseGlobalFlags(argv: string[]): ParsedGlobal {
   let mode: BrowserMode = "workspace";
   let modeExplicit = false;
   let space = defaultSpace();
@@ -195,8 +200,7 @@ function parseGlobalFlags(argv: string[]): ParsedGlobal {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--") {
-      // Preserve `--` and everything after it verbatim for `desk win launch -- <cmd> [args...]`.
-      rest.push(...argv.slice(i));
+      rest.push(...argv.slice(i + 1));
       break;
     }
     if (a === "--json") {
@@ -204,21 +208,33 @@ function parseGlobalFlags(argv: string[]): ParsedGlobal {
     } else if (a === "--ephemeral") {
       mode = "ephemeral";
       modeExplicit = true;
-    } else if ((a === "--mode" || a === "-m") && argv[i + 1]) {
-      const raw = argv[++i];
+    } else if (a === "--mode" || a === "-m") {
+      const raw = requireFlagOperand(argv, i, a);
+      i++;
       if (raw !== "workspace" && raw !== "ephemeral") {
         throw new Error(`Invalid --mode '${raw}' (expected workspace or ephemeral)`);
       }
       mode = raw;
       modeExplicit = true;
-    } else if ((a === "--space" || a === "-s") && argv[i + 1]) {
-      space = argv[++i];
-    } else if ((a === "--tab" || a === "-t") && argv[i + 1]) {
-      tabId = argv[++i];
-    } else if ((a === "--win" || a === "-w") && argv[i + 1]) {
-      winId = argv[++i];
-    } else {
+    } else if (a === "--space" || a === "-s") {
+      space = requireFlagOperand(argv, i, a);
+      i++;
+    } else if (a === "--tab" || a === "-t") {
+      tabId = requireFlagOperand(argv, i, a);
+      i++;
+    } else if (a === "--win" || a === "-w") {
+      winId = requireFlagOperand(argv, i, a);
+      i++;
+    } else if (a === "-h" || a === "--help") {
       rest.push(a);
+      break;
+    } else if (a.startsWith("-")) {
+      throw new Error(`Unknown global option '${a}'. Run 'desk --help'.`);
+    } else {
+      // Stop extracting global flags once the primary command token is reached so subcommand
+      // flags and literal text (e.g. `desk -s a win fill @u1 --json`) are never hijacked.
+      rest.push(...argv.slice(i));
+      break;
     }
   }
   return { mode, modeExplicit, space, tabId, winId, json, rest };
@@ -230,24 +246,130 @@ function parseSizeWxH(raw: string): [number, number] {
   return [Number(m[1]), Number(m[2])];
 }
 
-function parseOptionalBoolFlag(args: string[], idx: number): { value: boolean; consumedNext: boolean } {
+function requireFlagOperand(args: string[], idx: number, flag: string): string {
   const next = args[idx + 1];
-  if (next === "true" || next === "1") return { value: true, consumedNext: true };
-  if (next === "false" || next === "0") return { value: false, consumedNext: true };
-  return { value: true, consumedNext: false };
+  if (next === undefined || (next.startsWith("-") && !/^-\d/.test(next))) {
+    throw new Error(`Missing value for '${flag}'`);
+  }
+  return next;
+}
+
+type WinFlagKind = "boolean" | "string" | "number";
+type WinFlagSchema = Record<string, WinFlagKind | { kind: WinFlagKind; short: string }>;
+
+const NEG_POS_PREFIX = "\0NEG:";
+
+function parseWinFlags(
+  sub: string,
+  args: string[],
+  schema: WinFlagSchema,
+  opts: { allowPositionals?: boolean } = {},
+): {
+  values: Record<string, string | boolean | undefined>;
+  numbers: Record<string, number | undefined>;
+  positionals: string[];
+} {
+  const allowPositionals = opts.allowPositionals ?? true;
+  const utilOpts: Record<string, { type: "boolean" | "string"; short?: string }> = {};
+  const valueFlags = new Set<string>();
+  const numberKeys = new Set<string>();
+
+  for (const [name, def] of Object.entries(schema)) {
+    const kind = typeof def === "string" ? def : def.kind;
+    const short = typeof def === "string" ? undefined : def.short;
+    utilOpts[name] = { type: kind === "boolean" ? "boolean" : "string", ...(short ? { short } : {}) };
+    if (kind !== "boolean") {
+      valueFlags.add(`--${name}`);
+      if (short) valueFlags.add(`-${short}`);
+    }
+    if (kind === "number") numberKeys.add(name);
+  }
+
+  // Pre-normalize negative numbers so `--x -20` binds to `--x` and standalone `-25` positionals survive `strict: true`.
+  const normalized: string[] = [];
+  let afterSep = false;
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i];
+    if (afterSep) {
+      normalized.push(tok);
+      continue;
+    }
+    if (tok === "--") {
+      afterSep = true;
+      normalized.push(tok);
+      continue;
+    }
+    const next = args[i + 1];
+    if (valueFlags.has(tok) && next !== undefined && /^-\d/.test(next)) {
+      normalized.push(`${tok}=${next}`);
+      i++;
+      continue;
+    }
+    if (/^-\d/.test(tok)) {
+      normalized.push(`${NEG_POS_PREFIX}${tok}`);
+      continue;
+    }
+    normalized.push(tok);
+  }
+
+  let parsed: { values: Record<string, unknown>; positionals: string[] };
+  try {
+    parsed = parseArgs({
+      args: normalized,
+      options: utilOpts,
+      strict: true,
+      allowPositionals: true,
+    }) as { values: Record<string, unknown>; positionals: string[] };
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    const msg = errorMessage(err);
+    if (code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE") {
+      const m = /Option '(-{1,2}[A-Za-z0-9][\w-]*)/.exec(msg);
+      throw new Error(`Missing value for '${m ? m[1] : `win ${sub}`}'`);
+    }
+    if (code === "ERR_PARSE_ARGS_UNKNOWN_OPTION") {
+      const m = /Unknown option '([^']+)'/.exec(msg);
+      throw new Error(`Unknown win ${sub} option '${m ? m[1] : msg}'`);
+    }
+    throw err;
+  }
+
+  const positionals = parsed.positionals.map((p) =>
+    p.startsWith(NEG_POS_PREFIX) ? p.slice(NEG_POS_PREFIX.length) : p,
+  );
+  if (!allowPositionals && positionals.length > 0) {
+    throw new Error(`Unexpected positional argument '${positionals[0]}' for 'desk win ${sub}'`);
+  }
+
+  const values = parsed.values as Record<string, string | boolean | undefined>;
+  const numbers: Record<string, number | undefined> = {};
+  for (const key of numberKeys) {
+    const raw = values[key];
+    if (typeof raw === "string") {
+      const num = Number(raw);
+      if (!Number.isFinite(num) || raw.trim() === "") {
+        throw new Error(`Invalid numeric value '${raw}' for '--${key}'`);
+      }
+      numbers[key] = num;
+    }
+  }
+
+  return { values, numbers, positionals };
 }
 
 async function parseClipArgs(
   args: string[],
   base: Record<string, unknown>,
 ): Promise<{ method: string; params: Record<string, unknown> }> {
-  const primary = args.includes("--primary");
-  const sensitive = args.includes("--sensitive");
-  const useStdin = args.includes("--stdin");
-  const filtered = args.filter(
-    (a) => a !== "--primary" && a !== "--sensitive" && a !== "--stdin",
-  );
-  const sub = filtered[0] || "get";
+  const { values, positionals } = parseWinFlags("clip", args, {
+    primary: "boolean",
+    sensitive: "boolean",
+    stdin: "boolean",
+  });
+  const primary = Boolean(values.primary);
+  const sensitive = Boolean(values.sensitive);
+  const useStdin = Boolean(values.stdin);
+  const sub = positionals[0] || "get";
 
   if (sub === "get") {
     return { method: "desktop.clipboard", params: { ...base, action: "get", primary } };
@@ -256,7 +378,7 @@ async function parseClipArgs(
     return { method: "desktop.clipboard", params: { ...base, action: "clear", primary } };
   }
   if (sub === "set") {
-    const rest = filtered.slice(1);
+    const rest = positionals.slice(1);
     if (!useStdin && rest.length === 0 && process.stdin.isTTY) {
       throw new Error("Usage: desk clip set <text> [--sensitive] (or pipe stdin / pass --stdin)");
     }
@@ -269,7 +391,12 @@ async function parseClipArgs(
   throw new Error(`Unknown clip subcommand '${sub}' (expected get, set, or clear)`);
 }
 
-async function parseDesktopCommand(
+const WIN_COMMON_OPTS = {
+  win: { kind: "string" as const, short: "w" },
+  "allow-foreign": "boolean" as const,
+};
+
+export async function parseDesktopCommand(
   args: string[],
   base: Record<string, unknown>,
   globalWinId?: string,
@@ -280,298 +407,401 @@ async function parseDesktopCommand(
     ...base,
     ...(globalWinId ? { winId: globalWinId } : {}),
   };
+  const withWin = (values: Record<string, string | boolean | undefined>) => {
+    const winId = (values.win as string | undefined) ?? globalWinId;
+    return {
+      ...desktopBase,
+      ...(winId ? { winId } : {}),
+      allowForeign: Boolean(values["allow-foreign"]),
+    };
+  };
 
   if (!sub || sub === "list" || sub === "windows") {
+    const { values } = parseWinFlags("list", rest, { all: "boolean" }, { allowPositionals: false });
     return {
       method: "desktop.windows",
-      params: { ...desktopBase, all: rest.includes("--all") },
+      params: { ...desktopBase, all: Boolean(values.all) },
     };
   }
 
   if (sub === "launch") {
-    let float = false;
-    let enableIme = false;
-    let waitWindow = true;
-    let size: [number, number] | undefined;
-    let cwd: string | undefined;
-    let timeoutMs: number | undefined;
-    let cmd = "";
-    let cmdArgs: string[] = [];
-
     const sepIdx = rest.indexOf("--");
-    const optTokens = sepIdx >= 0 ? rest.slice(0, sepIdx) : rest;
-    for (let i = 0; i < optTokens.length; i++) {
-      const a = optTokens[i];
-      if (!cmd && a === "--float") float = true;
-      else if (!cmd && a === "--ime") enableIme = true;
-      else if (!cmd && a === "--no-wait") waitWindow = false;
-      else if (!cmd && a === "--size" && optTokens[i + 1]) size = parseSizeWxH(optTokens[++i]);
-      else if (!cmd && a === "--cwd" && optTokens[i + 1]) cwd = resolve(optTokens[++i]);
-      else if (!cmd && a === "--timeout" && optTokens[i + 1]) timeoutMs = Number(optTokens[++i]);
-      else if (!cmd && a.startsWith("-")) {
-        throw new Error(`Unknown win launch option '${a}' (use '--' before command args)`);
-      } else if (!cmd) {
-        cmd = a;
-        cmdArgs = optTokens.slice(i + 1);
-        break;
-      }
-    }
-
+    let optSlice: string[];
+    let cmdSlice: string[];
     if (sepIdx >= 0) {
-      const afterSep = rest.slice(sepIdx + 1);
-      if (afterSep.length > 0) {
-        cmd = afterSep[0];
-        cmdArgs = afterSep.slice(1);
+      optSlice = rest.slice(0, sepIdx);
+      cmdSlice = rest.slice(sepIdx + 1);
+    } else {
+      // Allow omitting `--` (`desk win launch --float foot -e sh`): split at first non-option token.
+      const valueOpts = new Set(["--size", "--cwd", "--timeout"]);
+      let splitAt = rest.length;
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i];
+        if (valueOpts.has(a)) {
+          i++;
+          continue;
+        }
+        if (!a.startsWith("-")) {
+          splitAt = i;
+          break;
+        }
       }
+      optSlice = rest.slice(0, splitAt);
+      cmdSlice = rest.slice(splitAt);
     }
 
+    const { values, numbers } = parseWinFlags(
+      "launch",
+      optSlice,
+      {
+        float: "boolean",
+        ime: "boolean",
+        "no-wait": "boolean",
+        size: "string",
+        cwd: "string",
+        timeout: "number",
+      },
+      { allowPositionals: false },
+    );
+
+    const cmd = cmdSlice[0] || "";
     if (!cmd) {
       throw new Error(
         "Usage: desk win launch [--float] [--size WxH] [--cwd DIR] [--ime] [--no-wait] -- <cmd> [args...]",
       );
     }
+    const size = typeof values.size === "string" ? parseSizeWxH(values.size) : undefined;
+    const cwd = typeof values.cwd === "string" ? resolve(values.cwd) : undefined;
 
     return {
       method: "desktop.launch",
       params: {
         ...desktopBase,
         cmd,
-        args: cmdArgs,
-        float,
-        enableIme,
-        waitWindow,
+        args: cmdSlice.slice(1),
+        float: Boolean(values.float),
+        enableIme: Boolean(values.ime),
+        waitWindow: !values["no-wait"],
         ...(size ? { size } : {}),
         ...(cwd ? { cwd } : {}),
-        ...(timeoutMs ? { timeoutMs } : {}),
+        ...(numbers.timeout !== undefined ? { timeoutMs: numbers.timeout } : {}),
       },
     };
   }
 
   if (sub === "use") {
-    const winId = rest.find((a) => !a.startsWith("-"));
-    if (!winId) throw new Error("Usage: desk win use <wN> [--claim] [--allow-foreign]");
+    const { values, positionals } = parseWinFlags("use", rest, {
+      claim: "boolean",
+      "allow-foreign": "boolean",
+    });
+    if (!positionals[0] || positionals.length > 1) {
+      throw new Error("Usage: desk win use <wN> [--claim] [--allow-foreign]");
+    }
     return {
       method: "desktop.use",
       params: {
         ...desktopBase,
-        winId,
-        claim: rest.includes("--claim"),
-        allowForeign: rest.includes("--allow-foreign"),
+        winId: positionals[0],
+        claim: Boolean(values.claim),
+        allowForeign: Boolean(values["allow-foreign"]),
+      },
+    };
+  }
+
+  if (sub === "snap" || sub === "snapshot") {
+    const { values, numbers } = parseWinFlags(
+      "snap",
+      rest,
+      {
+        ...WIN_COMMON_OPTS,
+        interactive: { kind: "boolean", short: "i" },
+        max: "number",
+      },
+      { allowPositionals: false },
+    );
+    return {
+      method: "desktop.snapshot",
+      params: {
+        ...withWin(values),
+        interactiveOnly: Boolean(values.interactive),
+        ...(numbers.max !== undefined ? { maxNodes: numbers.max } : {}),
+      },
+    };
+  }
+
+  if (sub === "read") {
+    const { values, numbers } = parseWinFlags(
+      "read",
+      rest,
+      { ...WIN_COMMON_OPTS, max: "number" },
+      { allowPositionals: false },
+    );
+    return {
+      method: "desktop.read",
+      params: {
+        ...withWin(values),
+        ...(numbers.max !== undefined ? { maxChars: numbers.max } : {}),
+      },
+    };
+  }
+
+  if (sub === "click") {
+    const { values, positionals } = parseWinFlags("click", rest, {
+      ...WIN_COMMON_OPTS,
+      action: "string",
+    });
+    if (!positionals[0] || positionals.length > 1) {
+      throw new Error("Usage: desk win click <@uN> [--action NAME] [--win wN] [--allow-foreign]");
+    }
+    return {
+      method: "desktop.click",
+      params: {
+        ...withWin(values),
+        ref: positionals[0],
+        ...(typeof values.action === "string" ? { action: values.action } : {}),
+      },
+    };
+  }
+
+  if (sub === "fill") {
+    const { values, positionals } = parseWinFlags("fill", rest, {
+      ...WIN_COMMON_OPTS,
+      "no-clear": "boolean",
+      submit: "boolean",
+    });
+    if (positionals.length < 2) {
+      throw new Error(
+        "Usage: desk win fill <@uN> <text> [--no-clear] [--submit] [--win wN] [--allow-foreign]",
+      );
+    }
+    return {
+      method: "desktop.fill",
+      params: {
+        ...withWin(values),
+        ref: positionals[0],
+        text: positionals.slice(1).join(" "),
+        clear: !values["no-clear"],
+        submit: Boolean(values.submit),
       },
     };
   }
 
   if (sub === "wait") {
-    const p: Record<string, unknown> = {
-      ...desktopBase,
-      gone: rest.includes("--gone"),
-      all: rest.includes("--all"),
-      allowForeign: rest.includes("--allow-foreign"),
+    const { values, numbers } = parseWinFlags(
+      "wait",
+      rest,
+      {
+        ...WIN_COMMON_OPTS,
+        gone: "boolean",
+        all: "boolean",
+        class: "string",
+        title: "string",
+        text: "string",
+        role: "string",
+        ms: "number",
+        timeout: "number",
+      },
+      { allowPositionals: false },
+    );
+    return {
+      method: "desktop.wait",
+      params: {
+        ...withWin(values),
+        gone: Boolean(values.gone),
+        all: Boolean(values.all),
+        ...(typeof values.class === "string" ? { appClass: values.class } : {}),
+        ...(typeof values.title === "string" ? { titleContains: values.title } : {}),
+        ...(typeof values.text === "string" ? { text: values.text } : {}),
+        ...(typeof values.role === "string" ? { role: values.role } : {}),
+        ...(numbers.ms !== undefined ? { timeMs: numbers.ms } : {}),
+        ...(numbers.timeout !== undefined ? { timeoutMs: numbers.timeout } : {}),
+      },
     };
-    for (let i = 0; i < rest.length; i++) {
-      if ((rest[i] === "--win" || rest[i] === "-w") && rest[i + 1]) p.winId = rest[++i];
-      else if (rest[i] === "--class" && rest[i + 1]) p.appClass = rest[++i];
-      else if (rest[i] === "--title" && rest[i + 1]) p.titleContains = rest[++i];
-      else if (rest[i] === "--ms" && rest[i + 1]) p.timeMs = Number(rest[++i]);
-      else if (rest[i] === "--timeout" && rest[i + 1]) p.timeoutMs = Number(rest[++i]);
-    }
-    return { method: "desktop.wait", params: p };
   }
 
   if (sub === "shot" || sub === "screenshot") {
-    const p: Record<string, unknown> = {
-      ...desktopBase,
-      allowForeign: rest.includes("--allow-foreign"),
+    const { values, numbers, positionals } = parseWinFlags("shot", rest, {
+      ...WIN_COMMON_OPTS,
+      output: "string",
+      region: "string",
+      scale: "number",
+    });
+    if (positionals.length > 1) {
+      throw new Error(
+        "Usage: desk win shot [out.png] [--win wN] [--output NAME] [--region \"X,Y WxH\"] [--scale N]",
+      );
+    }
+    return {
+      method: "desktop.shot",
+      params: {
+        ...withWin(values),
+        ...(typeof values.output === "string" ? { output: values.output } : {}),
+        ...(typeof values.region === "string" ? { region: values.region } : {}),
+        ...(numbers.scale !== undefined ? { scale: numbers.scale } : {}),
+        ...(positionals[0] ? { outPath: resolve(positionals[0]) } : {}),
+      },
     };
-    const positional: string[] = [];
-    for (let i = 0; i < rest.length; i++) {
-      const a = rest[i];
-      if ((a === "--win" || a === "-w") && rest[i + 1]) p.winId = rest[++i];
-      else if (a === "--output" && rest[i + 1]) p.output = rest[++i];
-      else if (a === "--region" && rest[i + 1]) p.region = rest[++i];
-      else if (a === "--scale" && rest[i + 1]) p.scale = Number(rest[++i]);
-      else if (a === "--allow-foreign") continue;
-      else if (!a.startsWith("-")) positional.push(a);
-    }
-    if (positional[0]) {
-      p.outPath = resolve(positional[0]);
-    }
-    return { method: "desktop.shot", params: p };
   }
 
   if (sub === "key" || sub === "press") {
-    let winId = globalWinId;
-    const allowForeign = rest.includes("--allow-foreign");
-    const positional: string[] = [];
-    for (let i = 0; i < rest.length; i++) {
-      const a = rest[i];
-      if ((a === "--win" || a === "-w") && rest[i + 1]) winId = rest[++i];
-      else if (a === "--allow-foreign") continue;
-      else positional.push(a);
+    const { values, positionals } = parseWinFlags("key", rest, WIN_COMMON_OPTS);
+    if (!positionals[0] || positionals.length > 1) {
+      throw new Error("Usage: desk win key <chord> [--win wN] [--allow-foreign]");
     }
-    if (!positional[0]) throw new Error("Usage: desk win key <chord> [--win wN] [--allow-foreign]");
     return {
       method: "desktop.key",
       params: {
-        ...desktopBase,
-        ...(winId ? { winId } : {}),
-        key: positional[0],
-        allowForeign,
+        ...withWin(values),
+        key: positionals[0],
       },
     };
   }
 
   if (sub === "type") {
-    let winId = globalWinId;
-    let delayMs: number | undefined;
-    let submit = false;
-    let focus = false;
-    let allowForeign = false;
-    const positional: string[] = [];
-    let literalMode = false;
-    for (let i = 0; i < rest.length; i++) {
-      const a = rest[i];
-      if (literalMode) {
-        positional.push(a);
-        continue;
-      }
-      if (a === "--") literalMode = true;
-      else if ((a === "--win" || a === "-w") && rest[i + 1]) winId = rest[++i];
-      else if (a === "--delay" && rest[i + 1]) delayMs = Number(rest[++i]);
-      else if (a === "--submit") submit = true;
-      else if (a === "--focus") focus = true;
-      else if (a === "--allow-foreign") allowForeign = true;
-      else positional.push(a);
-    }
-    const text = positional.join(" ");
+    const { values, numbers, positionals } = parseWinFlags("type", rest, {
+      ...WIN_COMMON_OPTS,
+      delay: "number",
+      submit: "boolean",
+      focus: "boolean",
+    });
+    const text = positionals.join(" ");
     if (!text) {
       throw new Error("Usage: desk win type <text> [--win wN] [--submit] [--focus] [--allow-foreign]");
     }
     return {
       method: "desktop.type",
       params: {
-        ...desktopBase,
-        ...(winId ? { winId } : {}),
+        ...withWin(values),
         text,
-        ...(delayMs !== undefined ? { delayMs } : {}),
-        submit,
-        focus,
-        allowForeign,
+        ...(numbers.delay !== undefined ? { delayMs: numbers.delay } : {}),
+        submit: Boolean(values.submit),
+        focus: Boolean(values.focus),
       },
     };
   }
 
   if (sub === "resize") {
-    let winId = globalWinId;
-    const allowForeign = rest.includes("--allow-foreign");
-    const nums: number[] = [];
-    for (let i = 0; i < rest.length; i++) {
-      const a = rest[i];
-      if ((a === "--win" || a === "-w") && rest[i + 1]) winId = rest[++i];
-      else if (a === "--allow-foreign") continue;
-      else if (!a.startsWith("-")) nums.push(Number(a));
-    }
-    if (nums.length < 2 || !Number.isFinite(nums[0]) || !Number.isFinite(nums[1])) {
+    const { values, positionals } = parseWinFlags("resize", rest, WIN_COMMON_OPTS);
+    const w = Number(positionals[0]);
+    const h = Number(positionals[1]);
+    if (positionals.length !== 2 || !Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
       throw new Error("Usage: desk win resize <width> <height> [--win wN] [--allow-foreign]");
     }
     return {
       method: "desktop.configure",
       params: {
-        ...desktopBase,
-        ...(winId ? { winId } : {}),
-        resize: [nums[0], nums[1]],
-        allowForeign,
+        ...withWin(values),
+        resize: [w, h],
       },
     };
   }
 
   if (sub === "move") {
-    let winId = globalWinId;
-    let x: number | undefined;
-    let y: number | undefined;
-    let workspace: string | undefined;
-    let follow = false;
-    let allowForeign = false;
-    for (let i = 0; i < rest.length; i++) {
-      const a = rest[i];
-      if ((a === "--win" || a === "-w") && rest[i + 1]) winId = rest[++i];
-      else if (a === "--x" && rest[i + 1]) x = Number(rest[++i]);
-      else if (a === "--y" && rest[i + 1]) y = Number(rest[++i]);
-      else if (a === "--workspace" && rest[i + 1]) workspace = rest[++i];
-      else if (a === "--follow") follow = true;
-      else if (a === "--allow-foreign") allowForeign = true;
-    }
-    if ((x === undefined || y === undefined) && !workspace) {
-      throw new Error("Usage: desk win move <--x X --y Y | --workspace WS [--follow]> [--win wN] [--allow-foreign]");
+    const { values, numbers } = parseWinFlags(
+      "move",
+      rest,
+      {
+        ...WIN_COMMON_OPTS,
+        x: "number",
+        y: "number",
+        workspace: "string",
+        follow: "boolean",
+      },
+      { allowPositionals: false },
+    );
+    const hasX = numbers.x !== undefined;
+    const hasY = numbers.y !== undefined;
+    if (hasX !== hasY || (!hasX && typeof values.workspace !== "string")) {
+      throw new Error(
+        "Usage: desk win move <--x X --y Y | --workspace WS [--follow]> [--win wN] [--allow-foreign]",
+      );
     }
     return {
       method: "desktop.configure",
       params: {
-        ...desktopBase,
-        ...(winId ? { winId } : {}),
-        ...(x !== undefined && y !== undefined ? { move: [x, y] } : {}),
-        ...(workspace ? { workspace, silent: !follow } : {}),
-        allowForeign,
+        ...withWin(values),
+        ...(hasX && hasY ? { move: [numbers.x!, numbers.y!] } : {}),
+        ...(typeof values.workspace === "string"
+          ? { workspace: values.workspace, silent: !values.follow }
+          : {}),
       },
     };
   }
 
   if (sub === "state" || sub === "configure") {
-    const p: Record<string, unknown> = {
-      ...desktopBase,
-      allowForeign: rest.includes("--allow-foreign"),
+    // Normalize optional boolean operands `--float [true|false|1|0]` and `--fullscreen [true|false|1|0]`.
+    const normRest: string[] = [];
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === "--float" || a === "--fullscreen") {
+        const next = rest[i + 1];
+        if (next === "true" || next === "1" || next === "false" || next === "0") {
+          normRest.push(`${a}=${next === "true" || next === "1" ? "true" : "false"}`);
+          i++;
+        } else {
+          normRest.push(`${a}=true`);
+        }
+      } else {
+        normRest.push(a);
+      }
+    }
+    const { values } = parseWinFlags(
+      "state",
+      normRest,
+      {
+        ...WIN_COMMON_OPTS,
+        float: "string",
+        fullscreen: "string",
+        center: "boolean",
+        focus: "boolean",
+      },
+      { allowPositionals: false },
+    );
+    const parseBoolStr = (flag: string, raw: string | boolean | undefined): boolean | undefined => {
+      if (raw === undefined) return undefined;
+      if (raw === "true" || raw === "1" || raw === true) return true;
+      if (raw === "false" || raw === "0" || raw === false) return false;
+      throw new Error(`Invalid boolean value '${String(raw)}' for '--${flag}' (expected true or false)`);
     };
-    for (let i = 0; i < rest.length; i++) {
-      const a = rest[i];
-      if ((a === "--win" || a === "-w") && rest[i + 1]) p.winId = rest[++i];
-      else if (a === "--float") {
-        const b = parseOptionalBoolFlag(rest, i);
-        p.float = b.value;
-        if (b.consumedNext) i++;
-      } else if (a === "--fullscreen") {
-        const b = parseOptionalBoolFlag(rest, i);
-        p.fullscreen = b.value;
-        if (b.consumedNext) i++;
-      } else if (a === "--center") p.center = true;
-      else if (a === "--focus") p.focus = true;
-    }
-    return { method: "desktop.configure", params: p };
-  }
-
-  if (sub === "focus") {
-    let winId = globalWinId;
-    const allowForeign = rest.includes("--allow-foreign");
-    for (let i = 0; i < rest.length; i++) {
-      const a = rest[i];
-      if ((a === "--win" || a === "-w") && rest[i + 1]) winId = rest[++i];
-      else if (!a.startsWith("-")) winId = a;
-    }
+    const floatVal = parseBoolStr("float", values.float);
+    const fsVal = parseBoolStr("fullscreen", values.fullscreen);
     return {
-      method: "desktop.focus",
+      method: "desktop.configure",
       params: {
-        ...desktopBase,
-        ...(winId ? { winId } : {}),
-        allowForeign,
+        ...withWin(values),
+        ...(floatVal !== undefined ? { float: floatVal } : {}),
+        ...(fsVal !== undefined ? { fullscreen: fsVal } : {}),
+        ...(values.center ? { center: true } : {}),
+        ...(values.focus ? { focus: true } : {}),
       },
     };
   }
 
-  if (sub === "close") {
-    let winId = globalWinId;
-    const force = rest.includes("--force");
-    const allowForeign = rest.includes("--allow-foreign");
-    for (let i = 0; i < rest.length; i++) {
-      const a = rest[i];
-      if ((a === "--win" || a === "-w") && rest[i + 1]) winId = rest[++i];
-      else if (!a.startsWith("-")) winId = a;
+  if (sub === "focus") {
+    const { values, positionals } = parseWinFlags("focus", rest, WIN_COMMON_OPTS);
+    if (positionals.length > 1) {
+      throw new Error("Usage: desk win focus [wN] [--allow-foreign]");
     }
+    const baseParams = withWin(values);
+    if (positionals[0]) baseParams.winId = positionals[0];
+    return { method: "desktop.focus", params: baseParams };
+  }
+
+  if (sub === "close") {
+    const { values, positionals } = parseWinFlags("close", rest, {
+      ...WIN_COMMON_OPTS,
+      force: "boolean",
+    });
+    if (positionals.length > 1) {
+      throw new Error("Usage: desk win close [wN] [--allow-foreign] [--force]");
+    }
+    const baseParams = withWin(values);
+    if (positionals[0]) baseParams.winId = positionals[0];
     return {
       method: "desktop.close",
       params: {
-        ...desktopBase,
-        ...(winId ? { winId } : {}),
-        force,
-        allowForeign,
+        ...baseParams,
+        force: Boolean(values.force),
       },
     };
   }
@@ -810,8 +1040,9 @@ async function main(): Promise<void> {
 
     case "wins":
     case "windows": {
-      method = "desktop.windows";
-      params = { ...base, all: args.includes("--all") };
+      const out = await parseDesktopCommand(["list", ...args], base, parsed.winId);
+      method = out.method;
+      params = out.params;
       break;
     }
 
@@ -924,6 +1155,15 @@ async function main(): Promise<void> {
   } else if (method === "page.read" && r && typeof r.text === "string") {
     console.log(`# [${r.tabId}] ${r.title || "(untitled)"} — ${r.url}`);
     console.log(r.text);
+  } else if (method === "desktop.snapshot" && r && typeof r.text === "string") {
+    const truncTag = r.truncated ? ", truncated" : "";
+    console.log(
+      `# [${r.winId}] ${r.title || "(untitled)"} — ${r.class || "desktop"} (space=${r.space}, refs=${r.nodeCount}${truncTag})`,
+    );
+    console.log(r.text || "(empty snapshot)");
+  } else if (method === "desktop.read" && r && typeof r.text === "string") {
+    console.log(`# [${r.winId}] ${r.title || "(untitled)"} — ${r.class || "desktop"}`);
+    console.log(r.text);
   } else if ((method === "page.screenshot" || method === "desktop.shot") && r && typeof r.path === "string" && r.path) {
     console.log(r.path);
   } else if (method === "script.run" && r && Array.isArray(r.logs) && r.logs.length === 0) {
@@ -933,7 +1173,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(`desk: ${errorMessage(err)}`);
-  process.exit(1);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(`desk: ${errorMessage(err)}`);
+    process.exit(1);
+  });
+}

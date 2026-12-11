@@ -50,10 +50,30 @@ function main(): void {
     process.exit(2);
   }
 
-  const captureOutput = Boolean(statusPath && waitingPath);
+  let captureActive = Boolean(statusPath && waitingPath);
   let tail = "";
+  let lastSentinelCheck = Date.now();
+
+  const stopCapture = () => {
+    if (!captureActive) return;
+    captureActive = false;
+    tail = "";
+    child.stdout?.off("data", appendTail);
+    child.stderr?.off("data", appendTail);
+    child.stdout?.resume();
+    child.stderr?.resume();
+  };
+
   const appendTail = (chunk: Buffer | string) => {
-    if (!captureOutput) return;
+    if (!captureActive) return;
+    const now = Date.now();
+    if (now - lastSentinelCheck >= 400) {
+      lastSentinelCheck = now;
+      if (!waitingPath || !existsSync(waitingPath)) {
+        stopCapture();
+        return;
+      }
+    }
     const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
     tail += text;
     if (tail.length > TAIL_LIMIT) {
@@ -67,7 +87,7 @@ function main(): void {
       ...process.env,
       ...(spec.env ?? {}),
     },
-    stdio: captureOutput ? ["ignore", "pipe", "pipe"] : "ignore",
+    stdio: captureActive ? ["ignore", "pipe", "pipe"] : "ignore",
   });
 
   child.stdout?.on("data", appendTail);

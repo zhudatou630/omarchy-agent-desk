@@ -48,21 +48,25 @@ function call(method: string, args: unknown[]): Promise<unknown> {
   });
 }
 
+function invalidParams(message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = "INVALID_PARAMS";
+  return err;
+}
+
 function validateOptionObject(label: string, spec: ScriptOptionSpec, opts: unknown): void {
   if (opts === undefined || opts === null) return;
   if (typeof opts !== "object" || Array.isArray(opts)) {
-    throw new Error(`Invalid options for ${label}(): expected an object`);
+    throw invalidParams(`Invalid options for ${label}(): expected an object`);
   }
   const allowed = new Set(spec.keys);
   for (const key of Object.keys(opts as Record<string, unknown>)) {
     if (!allowed.has(key)) {
       const hint = spec.hints?.[key];
       const suggestion = hint ? ` Did you mean '${hint}'?` : "";
-      const err = new Error(
+      throw invalidParams(
         `Unknown option '${key}' for ${label}().${suggestion} Valid options: ${spec.keys.join(", ")}`,
-      ) as Error & { code?: string };
-      err.code = "INVALID_PARAMS";
-      throw err;
+      );
     }
   }
 }
@@ -128,7 +132,9 @@ for (const name of DESKTOP_SCRIPT_API_METHODS) {
         argv = argsOrOpts;
       } else if (argsOrOpts !== undefined && argsOrOpts !== null) {
         if (maybeOpts !== undefined) {
-          throw new Error("desktop.launch(): second argument must be an args array when three arguments are passed");
+          throw invalidParams(
+            "desktop.launch(): second argument must be an args array when three arguments are passed",
+          );
         }
         opts = argsOrOpts;
       }
@@ -154,7 +160,7 @@ for (const name of DESKTOP_SCRIPT_API_METHODS) {
       let opts: unknown = winIdOrOpts;
       if (typeof winIdOrOpts === "string") {
         if (maybeOpts !== undefined && (typeof maybeOpts !== "object" || Array.isArray(maybeOpts))) {
-          throw new Error("Invalid options for desktop.focus(): expected an object");
+          throw invalidParams("Invalid options for desktop.focus(): expected an object");
         }
         opts = { ...(maybeOpts as Record<string, unknown> | undefined), winId: winIdOrOpts };
       }

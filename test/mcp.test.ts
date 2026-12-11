@@ -1,11 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startDaemon } from "../src/daemon/server.ts";
+import { encodeSpaceHex } from "../src/hyprland/windows.ts";
 
 function testConfig() {
   const dir = mkdtempSync(join(tmpdir(), "agent-desk-test-"));
@@ -160,6 +161,10 @@ describe("Streamable HTTP MCP server", () => {
       assert.ok(toolNames.includes("script_run"));
       assert.ok(toolNames.includes("desktop_windows"));
       assert.ok(toolNames.includes("desktop_launch"));
+      assert.ok(toolNames.includes("desktop_snapshot"));
+      assert.ok(toolNames.includes("desktop_read"));
+      assert.ok(toolNames.includes("desktop_click"));
+      assert.ok(toolNames.includes("desktop_fill"));
       assert.ok(toolNames.includes("desktop_shot"));
       assert.ok(toolNames.includes("desktop_key"));
       assert.ok(toolNames.includes("desktop_type"));
@@ -183,12 +188,133 @@ describe("Streamable HTTP MCP server", () => {
       assert.equal(callJson.result.isError, false);
       assert.equal(callJson.result.structuredContent.pid, process.pid);
 
-      // 6. DELETE -> 204
+      // 6. tools/call desktop_snapshot & desktop_shot (inlineImage) + DELETE session desktop cleanup
+      const sessionSpace = `mcp-${sessionId.slice(0, 8)}`;
+      const unitName = `agent-desk-app-${encodeSpaceHex(sessionSpace)}-mcp1.scope`;
+      const stoppedUnits: string[] = [];
+      let liveClients = [
+        {
+          address: "0x9901",
+          stableId: "18000991",
+          pid: 9901,
+          class: "io.agentdesk.McpApp",
+          title: "McpApp",
+          workspace: { id: -99, name: "special:agent" },
+          tags: ["agent-desk*"],
+        },
+      ];
+      const tinyPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "base64",
+      );
+
+      daemon.core.desktop.setExec({
+        isHyprlandAvailable: async () => true,
+        readProcessCgroup: (pid) => (pid === 9901 ? `0::/app.slice/${unitName}` : null),
+        spawnStdin: async () => ({ exitCode: 0 }),
+        runFile: async (file, args) => {
+          if (file === "hyprctl") {
+            if (args[0] === "clients") return { stdout: JSON.stringify(liveClients), stderr: "" };
+            if (args[0] === "activewindow") return { stdout: "{}", stderr: "" };
+            if (args[0] === "monitors") {
+              return { stdout: JSON.stringify([{ name: "eDP-1", dpmsStatus: true }]), stderr: "" };
+            }
+            if (args[0] === "eval") {
+              if ((args[1] || "").includes("window.close")) liveClients = [];
+              return { stdout: "ok\n", stderr: "" };
+            }
+          }
+          if (file === "prlimit") {
+            writeFileSync(args[args.length - 1], tinyPng);
+            return { stdout: "", stderr: "" };
+          }
+          if (file === "systemctl" && args[1] === "list-units") {
+            return { stdout: "", stderr: "" };
+          }
+          if (file === "systemctl" && args[1] === "show") {
+            return { stdout: "inactive\n", stderr: "" };
+          }
+          if (file === "systemctl" && args[1] === "stop") {
+            stoppedUnits.push(...args.slice(2));
+            return { stdout: "", stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+      daemon.core.desktop.setAtspiRunner(async () => ({
+        ok: true,
+        busName: ":1.77",
+        toolkit: "gtk",
+        appPid: 9901,
+        truncated: false,
+        root: {
+          busName: ":1.77",
+          path: "/app/win",
+          role: "frame",
+          name: "McpApp",
+          description: "",
+          states: ["showing", "visible", "sensitive"],
+          interfaces: ["Accessible", "Component"],
+          actions: [],
+          children: [
+            {
+              busName: ":1.77",
+              path: "/app/btn",
+              role: "button",
+              name: "SubmitMcp",
+              description: "",
+              states: ["showing", "visible", "sensitive"],
+              interfaces: ["Accessible", "Action", "Component"],
+              actions: ["click"],
+              children: [],
+            },
+          ],
+        },
+      }));
+
+      const snapCall = await fetch(baseUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json", "mcp-session-id": sessionId },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "desktop_snapshot", arguments: { interactiveOnly: true } },
+        }),
+      });
+      assert.equal(snapCall.status, 200);
+      const snapJson = (await snapCall.json()) as {
+        result: { isError: boolean; structuredContent: { nodeCount: number; refs: Array<{ ref: string; name: string }> } };
+      };
+      assert.equal(snapJson.result.isError, false);
+      assert.equal(snapJson.result.structuredContent.nodeCount, 1);
+      assert.equal(snapJson.result.structuredContent.refs[0].name, "SubmitMcp");
+
+      const shotCall = await fetch(baseUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json", "mcp-session-id": sessionId },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: { name: "desktop_shot", arguments: { inlineImage: true } },
+        }),
+      });
+      assert.equal(shotCall.status, 200);
+      const shotJson = (await shotCall.json()) as {
+        result: { isError: boolean; content: Array<{ type: string; mimeType?: string }> };
+      };
+      assert.equal(shotJson.result.isError, false);
+      assert.equal(shotJson.result.content.some((c) => c.type === "image" && c.mimeType === "image/png"), true);
+
+      // 7. DELETE -> 204 and releases session's launched desktop window + scope unit
       const delRes = await fetch(baseUrl, {
         method: "DELETE",
         headers: { "mcp-session-id": sessionId },
       });
       assert.equal(delRes.status, 204);
+      assert.equal(liveClients.length, 0);
+      assert.deepEqual(stoppedUnits, [unitName]);
     } finally {
       await daemon.close();
       rmSync(dir, { recursive: true, force: true });

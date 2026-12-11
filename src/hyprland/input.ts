@@ -1,7 +1,8 @@
 import type { ActionOutcome, WindowInfo } from "../shared/protocol.ts";
 import { DeskError } from "../shared/errors.ts";
-import { errorMessage, sleep } from "../shared/util.ts";
+import { errorMessage, sleep, throwIfAborted } from "../shared/util.ts";
 import { defaultDesktopExec, luaQuote, type DesktopExec } from "./exec.ts";
+import { toggleSpecialWorkspace } from "./workspace.ts";
 
 export const MAX_TYPE_CHARS = 4096;
 const TYPE_CHUNK_SIZE = 16;
@@ -95,21 +96,33 @@ const ASCII_PUNCTUATION: Readonly<Record<string, { shift: boolean; key: string }
   "?": { shift: true, key: "slash" },
 };
 
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    throw new DeskError("CANCELLED", "Desktop input cancelled before completion");
-  }
-}
-
 function splitChordTokens(raw: string): string[] {
+  if (!raw) return [];
+  if (raw === " ") return ["space"];
+  // Preserve trailing "+ " as modifier + space before trimming outer whitespace.
+  if (/\+ $/.test(raw) && !/\+\+$/.test(raw.trimEnd())) {
+    const head = raw.slice(0, raw.lastIndexOf("+"));
+    const parts = head.split("+").map((s) => s.trim());
+    if (parts.some((p) => !p)) {
+      throw new DeskError("INVALID_PARAMS", `Malformed key chord '${raw}'`);
+    }
+    return [...parts, "space"];
+  }
   const trimmed = raw.trim();
   if (!trimmed) return [];
   if (trimmed === "+") return ["+"];
   if (trimmed.endsWith("++")) {
-    const prefix = trimmed.slice(0, -2).split("+").map((s) => s.trim()).filter(Boolean);
+    const prefix = trimmed.slice(0, -2).split("+").map((s) => s.trim());
+    if (prefix.some((p) => !p)) {
+      throw new DeskError("INVALID_PARAMS", `Malformed key chord '${raw}'`);
+    }
     return [...prefix, "+"];
   }
-  return trimmed.split("+").map((s) => s.trim()).filter(Boolean);
+  const parts = trimmed.split("+").map((s) => s.trim());
+  if (parts.some((p) => !p)) {
+    throw new DeskError("INVALID_PARAMS", `Malformed key chord '${raw}'`);
+  }
+  return parts;
 }
 
 export function normalizeHyprKey(raw: string): KeyStroke {
@@ -129,6 +142,12 @@ export function normalizeHyprKey(raw: string): KeyStroke {
 
   const keyToken = tokens[tokens.length - 1];
   const lower = keyToken.toLowerCase();
+  if (MOD_ALIASES[lower]) {
+    throw new DeskError(
+      "INVALID_PARAMS",
+      `Incomplete key chord '${raw}': modifier '${keyToken}' requires a target key (or explicit XKB keysym like Control_L)`,
+    );
+  }
 
   let key: string;
   if (KEY_ALIASES[lower]) {
@@ -157,9 +176,14 @@ export function normalizeHyprKey(raw: string): KeyStroke {
   return { mods: orderedMods.join(" "), key };
 }
 
+export function normalizeInputNewlines(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
+
 export function isPrintableUsAscii(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
+  const norm = normalizeInputNewlines(text);
+  for (let i = 0; i < norm.length; i++) {
+    const c = norm.charCodeAt(i);
     if (c === 0x0a || c === 0x09) continue;
     if (c < 0x20 || c > 0x7e) return false;
   }
@@ -245,6 +269,7 @@ export async function pressWindowKey(
 interface ActiveSeatSnapshot {
   activeStableId: string;
   activeAddress: string;
+  activeWorkspace: string;
   specialVisible: boolean;
 }
 
@@ -253,13 +278,18 @@ async function snapshotSeat(exec: DesktopExec, hyprWorkspace: string): Promise<A
     exec.runFile("hyprctl", ["activewindow", "-j"], { timeoutMs: 2000 }),
     exec.runFile("hyprctl", ["monitors", "-j"], { timeoutMs: 2000 }),
   ]);
-  const active = JSON.parse(activeRes.stdout || "{}") as { address?: string; stableId?: string };
+  const active = JSON.parse(activeRes.stdout || "{}") as {
+    address?: string;
+    stableId?: string;
+    workspace?: { name?: string };
+  };
   const monitors = JSON.parse(monitorsRes.stdout || "[]") as Array<{
     specialWorkspace?: { name?: string };
   }>;
   return {
     activeStableId: active.stableId || "",
     activeAddress: active.address || "",
+    activeWorkspace: active.workspace?.name || "",
     specialVisible: monitors.some((m) => m.specialWorkspace?.name === hyprWorkspace),
   };
 }
@@ -272,21 +302,26 @@ async function restoreSeatIfUnchanged(
 ): Promise<void> {
   try {
     const after = await snapshotSeat(exec, hyprWorkspace);
-    // If the user clicked another window meanwhile, never yank focus back.
-    if (after.activeStableId !== targetStableId) return;
+    // Still restore seat if focus remained on the target, shifted to a sibling window in special:agent,
+    // cleared to empty when Return closed the dialog (even if close_special_on_empty hid the workspace),
+    // or fell back to the user's prior window while an empty special:agent overlay remained open.
+    const userSwitchedElsewhere =
+      Boolean(after.activeStableId) &&
+      after.activeStableId !== targetStableId &&
+      after.activeStableId !== before.activeStableId &&
+      after.activeWorkspace !== hyprWorkspace;
+    if (userSwitchedElsewhere) return;
 
     if (!before.specialVisible && after.specialVisible) {
-      const shortName = hyprWorkspace.startsWith("special:")
-        ? hyprWorkspace.slice("special:".length)
-        : hyprWorkspace;
-      await exec.runFile(
-        "hyprctl",
-        ["eval", `hl.dispatch(hl.dsp.workspace.toggle_special(${luaQuote(shortName)}))`],
-        { timeoutMs: 2000 },
-      );
+      await toggleSpecialWorkspace(hyprWorkspace, exec);
     }
 
-    if (before.activeAddress && before.activeStableId && before.activeStableId !== targetStableId) {
+    if (
+      before.activeAddress &&
+      before.activeStableId &&
+      before.activeStableId !== targetStableId &&
+      after.activeStableId !== before.activeStableId
+    ) {
       const clientsRes = await exec.runFile("hyprctl", ["clients", "-j"], { timeoutMs: 2000 });
       const clients = JSON.parse(clientsRes.stdout || "[]") as Array<{
         stableId?: string;
@@ -306,7 +341,7 @@ async function restoreSeatIfUnchanged(
 
 export async function typeWindowText(
   win: WindowInfo,
-  text: string,
+  rawText: string,
   opts: {
     delayMs?: number;
     submit?: boolean;
@@ -323,13 +358,14 @@ export async function typeWindowText(
   code?: string;
   detail?: string;
 }> {
+  const text = normalizeInputNewlines(rawText);
   if (text.length > MAX_TYPE_CHARS) {
     throw new DeskError(
       "INVALID_PARAMS",
       `'text' length (${text.length}) exceeds maximum ${MAX_TYPE_CHARS} characters per call`,
     );
   }
-  throwIfAborted(opts.signal);
+  throwIfAborted(opts.signal, "Desktop input cancelled before completion");
 
   const hyprWorkspace = opts.hyprWorkspace || "special:agent";
 
@@ -371,7 +407,7 @@ export async function typeWindowText(
         method: "wtype",
         code: "UNICODE_REQUIRES_FOCUS",
         detail:
-          "Non-ASCII / Unicode text on Wayland uses 'wtype' which requires window focus (until Phase 2b AT-SPI). Pass focus=true / --focus.",
+          "Non-ASCII / Unicode keyboard typing via 'wtype' requires window focus. Use desktop.fill('@uN', text) for zero-focus background Unicode/Chinese input via AT-SPI, or pass focus=true / --focus.",
       };
     }
   }

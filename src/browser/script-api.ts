@@ -53,6 +53,10 @@ export const DESKTOP_SCRIPT_API_METHODS = [
   "launch",
   "use",
   "wait",
+  "snapshot",
+  "read",
+  "click",
+  "fill",
   "shot",
   "key",
   "type",
@@ -84,12 +88,43 @@ export interface ScriptDesktopApi {
     winId?: string;
     appClass?: string;
     titleContains?: string;
+    text?: string;
+    role?: string;
     gone?: boolean;
     all?: boolean;
     allowForeign?: boolean;
     timeMs?: number;
     timeoutMs?: number;
   }) => Promise<unknown>;
+  snapshot: (opts?: {
+    interactiveOnly?: boolean;
+    maxNodes?: number;
+    winId?: string;
+    allowForeign?: boolean;
+  }) => Promise<unknown>;
+  read: (opts?: {
+    maxChars?: number;
+    winId?: string;
+    allowForeign?: boolean;
+  }) => Promise<unknown>;
+  click: (
+    ref: string,
+    opts?: {
+      action?: string;
+      winId?: string;
+      allowForeign?: boolean;
+    },
+  ) => Promise<unknown>;
+  fill: (
+    ref: string,
+    text: string,
+    opts?: {
+      clear?: boolean;
+      submit?: boolean;
+      winId?: string;
+      allowForeign?: boolean;
+    },
+  ) => Promise<unknown>;
   shot: (opts?: {
     winId?: string;
     output?: string;
@@ -167,8 +202,28 @@ export const DESKTOP_SCRIPT_API_OPTION_SPECS: Partial<Record<DesktopScriptApiMet
   use: { argIndex: 1, keys: ["claim", "allowForeign"], hints: { force: "allowForeign" } },
   wait: {
     argIndex: 0,
-    keys: ["winId", "appClass", "titleContains", "gone", "all", "allowForeign", "timeMs", "timeoutMs"],
+    keys: ["winId", "appClass", "titleContains", "text", "role", "gone", "all", "allowForeign", "timeMs", "timeoutMs"],
     hints: { class: "appClass", title: "titleContains", ms: "timeMs", timeout: "timeoutMs", win: "winId" },
+  },
+  snapshot: {
+    argIndex: 0,
+    keys: ["interactiveOnly", "maxNodes", "winId", "allowForeign"],
+    hints: { interactive: "interactiveOnly", max: "maxNodes", win: "winId", force: "allowForeign" },
+  },
+  read: {
+    argIndex: 0,
+    keys: ["maxChars", "winId", "allowForeign"],
+    hints: { max: "maxChars", win: "winId", force: "allowForeign" },
+  },
+  click: {
+    argIndex: 1,
+    keys: ["action", "winId", "allowForeign"],
+    hints: { win: "winId", force: "allowForeign" },
+  },
+  fill: {
+    argIndex: 2,
+    keys: ["clear", "submit", "winId", "allowForeign"],
+    hints: { win: "winId", force: "allowForeign" },
   },
   shot: {
     argIndex: 0,

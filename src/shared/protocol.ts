@@ -131,3 +131,73 @@ export interface ClipboardResult {
   sensitive?: boolean;
   primary?: boolean;
 }
+
+export interface DesktopBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopSnapshotRef {
+  ref: string;
+  role: string;
+  name: string;
+  value?: string;
+  enabled: boolean;
+  disabled?: boolean;
+  checked?: boolean | "mixed";
+  focused?: boolean;
+  expanded?: boolean;
+  selected?: boolean;
+  editable?: boolean;
+  actions?: string[];
+  bounds?: DesktopBounds;
+  description?: string;
+}
+
+export interface DesktopSnapshotResult {
+  winId: string;
+  space: string;
+  class: string;
+  title: string;
+  pid: number;
+  toolkit?: string;
+  snapshotId: number;
+  nodeCount: number;
+  truncated: boolean;
+  text: string;
+  refs: DesktopSnapshotRef[];
+}
+
+export interface DesktopReadResult {
+  winId: string;
+  space: string;
+  class: string;
+  title: string;
+  text: string;
+  truncated: boolean;
+}
+
+export interface DesktopClickResult {
+  outcome: ActionOutcome;
+  winId: string;
+  title: string;
+  ref: string;
+  via?: "action" | "selection";
+  action?: string;
+  code?: string;
+  detail?: string;
+}
+
+export interface DesktopFillResult {
+  outcome: ActionOutcome;
+  winId: string;
+  title: string;
+  ref: string;
+  via?: "editable_text" | "value";
+  submitted?: boolean;
+  actualValue?: string;
+  code?: string;
+  detail?: string;
+}

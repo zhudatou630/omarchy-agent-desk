@@ -11,9 +11,18 @@ import { fileURLToPath } from "node:url";
 import type { DeskConfig } from "../shared/config.ts";
 import type { ActionOutcome, WindowInfo, WindowOrigin } from "../shared/protocol.ts";
 import { DeskError } from "../shared/errors.ts";
-import { ensureDir, errorMessage, normalizeSpaceName, sleep } from "../shared/util.ts";
+import { ensureDir, errorMessage, normalizeSpaceName, sleep, throwIfAborted } from "../shared/util.ts";
 import { UNOWNED_SPACE } from "../daemon/spaces.ts";
 import { defaultDesktopExec, luaQuote, type DesktopExec } from "./exec.ts";
+import {
+  defaultAtspiRunner,
+  normalizeUiRef,
+  toAtspiWindowSpec,
+  type AtspiRefEntry,
+  type AtspiRefTarget,
+  type AtspiRunner,
+  type AtspiWaitQueryResponse,
+} from "./atspi.ts";
 
 export const BROWSER_WINDOW_SPACE = "browser";
 
@@ -83,14 +92,17 @@ interface LaunchStatusPayload {
   tail?: string;
 }
 
-function shellSingleQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
+interface WindowUiRefBucket {
+  snapshotId: number;
+  keyToRef: Map<string, string>;
+  pathToRef: Map<string, string>;
+  refs: Set<string>;
 }
 
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    throw new DeskError("CANCELLED", "Desktop operation cancelled before completion");
-  }
+const MAX_WINDOW_UI_KEY_CACHE = 4096;
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function safeUnlink(path: string | undefined): void {
@@ -142,16 +154,25 @@ function hasAgentDeskTag(tags: string[]): boolean {
 export class DesktopWindowManager {
   private readonly config: DeskConfig;
   private exec: DesktopExec;
+  private atspi: AtspiRunner;
   private nextWinNum = 1;
+  private nextUiRefNum = 1;
   private readonly windowsById = new Map<string, ManagedWindow>();
   private readonly winIdByStableId = new Map<string, string>();
   private readonly spaces = new Map<string, DesktopSpaceRecord>();
+  private readonly uiRefs = new Map<string, AtspiRefEntry>();
+  private readonly uiBucketsByWinId = new Map<string, WindowUiRefBucket>();
   private syncChain: Promise<void> = Promise.resolve();
   private initialSyncDone = false;
 
-  constructor(config: DeskConfig, exec: DesktopExec = defaultDesktopExec) {
+  constructor(
+    config: DeskConfig,
+    exec: DesktopExec = defaultDesktopExec,
+    atspi: AtspiRunner = defaultAtspiRunner,
+  ) {
     this.config = config;
     this.exec = exec;
+    this.atspi = atspi;
   }
 
   setExec(exec: DesktopExec): void {
@@ -160,6 +181,14 @@ export class DesktopWindowManager {
 
   getExec(): DesktopExec {
     return this.exec;
+  }
+
+  setAtspiRunner(atspi: AtspiRunner): void {
+    this.atspi = atspi;
+  }
+
+  getAtspiRunner(): AtspiRunner {
+    return this.atspi;
   }
 
   ensureSpace(space: string): DesktopSpaceRecord {
@@ -296,25 +325,49 @@ export class DesktopWindowManager {
   }
 
   /** Serialized so concurrent sync callers can never apply an older snapshot over a newer one. */
-  async syncWindows(): Promise<void> {
-    const next = this.syncChain.catch(() => {}).then(() => this.doSyncWindows());
+  async syncWindows(opts: { requireHyprland?: boolean } = {}): Promise<void> {
+    const requireHyprland = Boolean(opts.requireHyprland);
+    const next = this.syncChain.catch(() => {}).then(() => this.doSyncWindows(requireHyprland));
     this.syncChain = next;
     await next;
   }
 
-  private async doSyncWindows(): Promise<void> {
-    if (!(await this.exec.isHyprlandAvailable())) return;
+  private async doSyncWindows(requireHyprland: boolean): Promise<void> {
+    if (this.exec === defaultDesktopExec) {
+      if (!process.env.HYPRLAND_INSTANCE_SIGNATURE) {
+        if (requireHyprland) {
+          throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
+        }
+        return;
+      }
+    } else if (!(await this.exec.isHyprlandAvailable())) {
+      if (requireHyprland) {
+        throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
+      }
+      return;
+    }
 
     const isInitialSync = !this.initialSyncDone;
-    this.initialSyncDone = true;
     if (isInitialSync) {
       await this.recoverActiveScopes();
     }
 
-    const [clientsRes, activeRes] = await Promise.all([
-      this.exec.runFile("hyprctl", ["clients", "-j"], { timeoutMs: 2500 }),
-      this.exec.runFile("hyprctl", ["activewindow", "-j"], { timeoutMs: 2500 }),
-    ]);
+    let clientsRes;
+    let activeRes;
+    try {
+      [clientsRes, activeRes] = await Promise.all([
+        this.exec.runFile("hyprctl", ["clients", "-j"], { timeoutMs: 2500 }),
+        this.exec.runFile("hyprctl", ["activewindow", "-j"], { timeoutMs: 2500 }),
+      ]);
+    } catch (err) {
+      if (this.exec === defaultDesktopExec && !(await this.exec.isHyprlandAvailable())) {
+        if (requireHyprland) {
+          throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
+        }
+        return;
+      }
+      throw err;
+    }
 
     const clients = (JSON.parse(clientsRes.stdout || "[]") as HyprClientRaw[]).filter(
       (c) => c.mapped !== false && Boolean(c.address),
@@ -422,15 +475,32 @@ export class DesktopWindowManager {
       }
     }
 
-    // Prune closed windows
+    // Mark initial sync complete only after pre-existing clients are safely registered.
+    this.initialSyncDone = true;
+
+    // Prune closed windows and drop finished systemd scopes from space tracking
+    const maybeEndedUnits: Array<{ space: string; unit: string }> = [];
     for (const [winId, win] of [...this.windowsById.entries()]) {
       if (!liveStableIds.has(win.stableId)) {
         this.windowsById.delete(winId);
         this.winIdByStableId.delete(win.stableId);
+        this.clearWindowUiRefs(winId);
         const sp = this.spaces.get(win.space);
         if (sp && sp.activeWinId === winId) {
           this.pickNextActive(sp);
         }
+        if (win.origin === "launched" && win.unit) {
+          maybeEndedUnits.push({ space: win.space, unit: win.unit });
+        }
+      }
+    }
+
+    for (const { space, unit } of maybeEndedUnits) {
+      const sp = this.spaces.get(space);
+      if (!sp || !sp.units.has(unit)) continue;
+      const stillReferenced = [...this.windowsById.values()].some((w) => w.unit === unit);
+      if (!stillReferenced && !(await this.isScopeActive(unit))) {
+        sp.units.delete(unit);
       }
     }
 
@@ -455,26 +525,39 @@ export class DesktopWindowManager {
     return out;
   }
 
-  private assertMutateAllowed(win: ManagedWindow, space: string, allowForeign: boolean): void {
-    if (
+  private isBrowserWindow(win: ManagedWindow): boolean {
+    return (
       win.origin === "browser" ||
+      win.space === BROWSER_WINDOW_SPACE ||
       win.class === this.config.chromeClass ||
       win.initialClass === this.config.chromeClass
-    ) {
+    );
+  }
+
+  private isProtectedSystemWindow(win: ManagedWindow): boolean {
+    return (
+      PROTECTED_SYSTEM_CLASS_RE.test(win.class) ||
+      PROTECTED_SYSTEM_CLASS_RE.test(win.initialClass)
+    );
+  }
+
+  private assertNotProtectedWindow(win: ManagedWindow): void {
+    if (this.isBrowserWindow(win)) {
       throw new DeskError(
         "PROTECTED_BROWSER_WINDOW",
         `Window '${win.winId}' is Agent Chrome; use browser 'page.*' commands instead of 'desktop.*' so per-Space tab isolation stays intact`,
       );
     }
-    if (
-      PROTECTED_SYSTEM_CLASS_RE.test(win.class) ||
-      PROTECTED_SYSTEM_CLASS_RE.test(win.initialClass)
-    ) {
+    if (this.isProtectedSystemWindow(win)) {
       throw new DeskError(
         "PROTECTED_WINDOW",
-        `Refusing to automate protected system/authentication window '${win.class || win.title}'`,
+        `Refusing to automate or inspect protected system/authentication window '${win.class || win.title}'`,
       );
     }
+  }
+
+  private assertMutateAllowed(win: ManagedWindow, space: string, allowForeign: boolean): void {
+    this.assertNotProtectedWindow(win);
     if (win.space === space) return;
     if (win.space === UNOWNED_SPACE) {
       if (!allowForeign) {
@@ -494,7 +577,8 @@ export class DesktopWindowManager {
   }
 
   private assertReadAllowed(win: ManagedWindow, space: string, allowForeign: boolean): void {
-    if (win.space === space || win.space === UNOWNED_SPACE || win.space === BROWSER_WINDOW_SPACE) {
+    this.assertNotProtectedWindow(win);
+    if (win.space === space || win.space === UNOWNED_SPACE) {
       return;
     }
     if (!allowForeign) {
@@ -505,14 +589,128 @@ export class DesktopWindowManager {
     }
   }
 
-  async resolveTargetWindow(
+  private ensureUiBucket(winId: string): WindowUiRefBucket {
+    let bucket = this.uiBucketsByWinId.get(winId);
+    if (!bucket) {
+      bucket = {
+        snapshotId: 0,
+        keyToRef: new Map(),
+        pathToRef: new Map(),
+        refs: new Set(),
+      };
+      this.uiBucketsByWinId.set(winId, bucket);
+    }
+    return bucket;
+  }
+
+  allocateUiRef(winId: string, nodeKey: string): string {
+    const bucket = this.ensureUiBucket(winId);
+    const existing = bucket.keyToRef.get(nodeKey);
+    if (existing) return existing;
+    const ref = `@u${this.nextUiRefNum++}`;
+    bucket.keyToRef.set(nodeKey, ref);
+    bucket.refs.add(ref);
+    return ref;
+  }
+
+  storeWindowSnapshotRefs(winId: string, refTargets: Map<string, AtspiRefTarget>): number {
+    const win = this.windowsById.get(winId);
+    if (!win) {
+      throw new DeskError("WINDOW_NOT_FOUND", `Window '${winId}' not found`);
+    }
+    const bucket = this.ensureUiBucket(winId);
+    bucket.snapshotId += 1;
+
+    // Bound per-window ref cache growth on long-lived apps with churning dynamic widgets.
+    if (bucket.keyToRef.size > MAX_WINDOW_UI_KEY_CACHE) {
+      const liveRefs = new Set(refTargets.keys());
+      for (const [key, ref] of [...bucket.keyToRef.entries()]) {
+        if (!liveRefs.has(ref)) {
+          bucket.keyToRef.delete(key);
+          bucket.refs.delete(ref);
+          this.uiRefs.delete(ref);
+        }
+      }
+      for (const [pKey, ref] of [...bucket.pathToRef.entries()]) {
+        if (!liveRefs.has(ref)) {
+          bucket.pathToRef.delete(pKey);
+        }
+      }
+    }
+
+    for (const [ref, target] of refTargets.entries()) {
+      const pathKey = `${target.busName}|${target.path}`;
+      const prevAtPath = bucket.pathToRef.get(pathKey);
+      if (prevAtPath && prevAtPath !== ref) {
+        // A virtualized row/cell recycled the same D-Bus path for a different item:
+        // evict the older @uN ref immediately so callers holding it receive STALE_REF.
+        const prevEntry = this.uiRefs.get(prevAtPath);
+        if (prevEntry) {
+          bucket.keyToRef.delete(prevEntry.nodeKey);
+        }
+        bucket.refs.delete(prevAtPath);
+        this.uiRefs.delete(prevAtPath);
+      }
+
+      bucket.pathToRef.set(pathKey, ref);
+      bucket.keyToRef.set(target.nodeKey, ref);
+      bucket.refs.add(ref);
+      this.uiRefs.set(ref, {
+        ...target,
+        ref,
+        winId,
+        stableId: win.stableId,
+      });
+    }
+    return bucket.snapshotId;
+  }
+
+  getUiRef(ref: string): AtspiRefEntry | undefined {
+    return this.uiRefs.get(ref);
+  }
+
+  clearWindowUiRefs(winId: string): void {
+    const bucket = this.uiBucketsByWinId.get(winId);
+    if (!bucket) return;
+    for (const ref of bucket.refs) {
+      this.uiRefs.delete(ref);
+    }
+    this.uiBucketsByWinId.delete(winId);
+  }
+
+  getAtspiMatchContext(win: Pick<WindowInfo, "winId" | "pid" | "unit">): {
+    siblings: WindowInfo[];
+    otherManagedPids: number[];
+  } {
+    const siblings: WindowInfo[] = [];
+    const siblingIds = new Set<string>([win.winId]);
+    for (const w of this.windowsById.values()) {
+      if (w.winId === win.winId) continue;
+      const samePid = win.pid > 0 && w.pid === win.pid;
+      const sameUnit = Boolean(win.unit && w.unit === win.unit);
+      if (samePid || sameUnit) {
+        siblings.push(this.toWindowInfo(w));
+        siblingIds.add(w.winId);
+      }
+    }
+
+    const otherPids = new Set<number>();
+    for (const w of this.windowsById.values()) {
+      if (!siblingIds.has(w.winId) && w.pid > 0 && w.pid !== win.pid) {
+        otherPids.add(w.pid);
+      }
+    }
+
+    return {
+      siblings,
+      otherManagedPids: [...otherPids],
+    };
+  }
+
+  private resolveSyncedWindow(
     space: string,
     opts: { winId?: string; forMutation: boolean; allowForeign?: boolean },
-  ): Promise<WindowInfo> {
-    if (!(await this.exec.isHyprlandAvailable())) {
-      throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
-    }
-    await this.syncWindows();
+  ): WindowInfo {
     this.touch(space);
 
     let win: ManagedWindow | undefined;
@@ -546,6 +744,54 @@ export class DesktopWindowManager {
     }
 
     return this.toWindowInfo(win);
+  }
+
+  async resolveAtspiActionTarget(
+    space: string,
+    opts: { winId?: string; ref: unknown; allowForeign?: boolean },
+  ): Promise<{ win: WindowInfo; ref: string; entry?: AtspiRefEntry }> {
+    const ref = normalizeUiRef(opts.ref);
+    await this.syncWindows({ requireHyprland: true });
+
+    if (opts.winId) {
+      const win = this.resolveSyncedWindow(space, {
+        winId: opts.winId,
+        forMutation: true,
+        allowForeign: opts.allowForeign,
+      });
+      const entry = this.uiRefs.get(ref);
+      if (!entry || entry.winId !== win.winId || entry.stableId !== win.stableId) {
+        return { win, ref, entry: undefined };
+      }
+      return { win, ref, entry };
+    }
+
+    const entry = this.uiRefs.get(ref);
+    if (entry && this.windowsById.has(entry.winId)) {
+      const win = this.resolveSyncedWindow(space, {
+        winId: entry.winId,
+        forMutation: true,
+        allowForeign: opts.allowForeign,
+      });
+      if (entry.stableId !== win.stableId) {
+        return { win, ref, entry: undefined };
+      }
+      return { win, ref, entry };
+    }
+
+    const win = this.resolveSyncedWindow(space, {
+      forMutation: true,
+      allowForeign: opts.allowForeign,
+    });
+    return { win, ref, entry: undefined };
+  }
+
+  async resolveTargetWindow(
+    space: string,
+    opts: { winId?: string; forMutation: boolean; allowForeign?: boolean },
+  ): Promise<WindowInfo> {
+    await this.syncWindows({ requireHyprland: true });
+    return this.resolveSyncedWindow(space, opts);
   }
 
   async useWindow(
@@ -603,9 +849,6 @@ export class DesktopWindowManager {
       signal?: AbortSignal;
     },
   ): Promise<{ outcome: ActionOutcome; space: string; unit: string; window?: WindowInfo }> {
-    if (!(await this.exec.isHyprlandAvailable())) {
-      throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
-    }
     const cmd = opts.cmd.trim();
     if (!cmd) throw new DeskError("INVALID_PARAMS", "Missing 'cmd'");
     if (opts.size) {
@@ -617,7 +860,7 @@ export class DesktopWindowManager {
     throwIfAborted(opts.signal);
 
     // Ensure initial sync runs before launching so newly mapped windows can be distinguished cleanly.
-    await this.syncWindows();
+    await this.syncWindows({ requireHyprland: true });
 
     const launchDir = join(this.config.runtimeDir, "launch");
     ensureDir(launchDir, 0o700);
@@ -816,20 +1059,28 @@ export class DesktopWindowManager {
       winId?: string;
       appClass?: string;
       titleContains?: string;
+      text?: string;
+      role?: string;
       gone?: boolean;
       all?: boolean;
       allowForeign?: boolean;
       timeMs?: number;
       timeoutMs?: number;
       signal?: AbortSignal;
+      waitIfPaused?: () => Promise<boolean>;
     },
   ): Promise<{
     outcome: ActionOutcome;
     window?: WindowInfo;
+    matched?: { role: string; name: string };
     code?: string;
     detail?: string;
   }> {
-    if (!(await this.exec.isHyprlandAvailable())) {
+    const wantSemantic = Boolean(opts.text?.trim() || opts.role?.trim());
+    const pureSleep =
+      !opts.winId && !opts.appClass && !opts.titleContains && !opts.gone && !wantSemantic;
+
+    if (pureSleep && !(await this.exec.isHyprlandAvailable())) {
       throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
     }
 
@@ -840,7 +1091,7 @@ export class DesktopWindowManager {
         throwIfAborted(opts.signal);
         await sleep(Math.min(100, end - Date.now()));
       }
-      if (!opts.winId && !opts.appClass && !opts.titleContains && !opts.gone) {
+      if (pureSleep) {
         return { outcome: "delivered" };
       }
     }
@@ -850,19 +1101,25 @@ export class DesktopWindowManager {
     const includeForeign = Boolean(opts.all || opts.allowForeign || opts.winId);
     const classNeedle = opts.appClass?.toLowerCase();
     const titleNeedle = opts.titleContains?.toLowerCase();
+    const pollSleepMs = wantSemantic ? 250 : 120;
 
     while (Date.now() < deadline) {
       throwIfAborted(opts.signal);
-      await this.syncWindows();
+      await this.syncWindows({ requireHyprland: true });
+
+      if (opts.winId) {
+        const explicit = this.windowsById.get(opts.winId);
+        if (explicit) {
+          this.assertReadAllowed(explicit, space, Boolean(opts.allowForeign));
+        }
+      }
 
       const matches = [...this.windowsById.values()].filter((w) => {
         if (!includeForeign && w.space !== space) return false;
-        if (
-          !opts.allowForeign &&
-          w.space !== space &&
-          w.space !== UNOWNED_SPACE &&
-          w.space !== BROWSER_WINDOW_SPACE
-        ) {
+        if (!opts.allowForeign && w.space !== space && w.space !== UNOWNED_SPACE) {
+          return false;
+        }
+        if (this.isBrowserWindow(w) || this.isProtectedSystemWindow(w)) {
           return false;
         }
         if (opts.winId && w.winId !== opts.winId) return false;
@@ -877,19 +1134,99 @@ export class DesktopWindowManager {
         return true;
       });
 
-      if (opts.gone) {
-        if (matches.length === 0) return { outcome: "delivered" };
-      } else if (matches.length > 0) {
-        return { outcome: "delivered", window: this.toWindowInfo(matches[0]) };
+      if (!wantSemantic) {
+        if (opts.gone) {
+          if (matches.length === 0) return { outcome: "delivered" };
+        } else if (matches.length > 0) {
+          return { outcome: "delivered", window: this.toWindowInfo(matches[0]) };
+        }
+        const rem = deadline - Date.now();
+        if (rem <= 0) break;
+        await sleep(Math.min(pollSleepMs, rem));
+        continue;
       }
 
-      await sleep(120);
+      // Semantic AT-SPI wait (text and/or role)
+      if (matches.length === 0) {
+        if (opts.gone) {
+          return { outcome: "delivered" };
+        }
+        const rem = deadline - Date.now();
+        if (rem <= 0) break;
+        await sleep(Math.min(pollSleepMs, rem));
+        continue;
+      }
+
+      if (opts.waitIfPaused && matches.some((w) => w.space !== space)) {
+        const didBlockOnPause = await opts.waitIfPaused();
+        if (didBlockOnPause) {
+          // Discard pre-pause window selection; re-sync and re-authorize after human takeover ends.
+          continue;
+        }
+      }
+
+      const remainingBeforeCall = deadline - Date.now();
+      if (remainingBeforeCall <= 0) break;
+
+      const candidates = matches.map((m) => toAtspiWindowSpec(this.toWindowInfo(m)));
+      const siblingsByWinId: Record<string, ReturnType<typeof toAtspiWindowSpec>[]> = {};
+      const otherPids = new Set<number>();
+      for (const m of matches) {
+        const ctx = this.getAtspiMatchContext(m);
+        siblingsByWinId[m.winId] = ctx.siblings.map(toAtspiWindowSpec);
+        for (const p of ctx.otherManagedPids) otherPids.add(p);
+      }
+
+      try {
+        const raw = await this.atspi(
+          {
+            op: "wait_query",
+            candidates,
+            siblingsByWinId,
+            otherManagedPids: [...otherPids],
+            ...(opts.role?.trim() ? { role: opts.role.trim() } : {}),
+            ...(opts.text?.trim() ? { text: opts.text.trim() } : {}),
+          },
+          { signal: opts.signal, timeoutMs: Math.max(80, Math.min(4000, remainingBeforeCall)) },
+        );
+        if (Date.now() > deadline) break;
+        if (raw.ok === true) {
+          const parsed = raw as unknown as AtspiWaitQueryResponse;
+          const items = parsed.results ?? [];
+          if (opts.gone) {
+            // Only treat gone=true as satisfied when every open candidate window returned an
+            // exhaustive "not_matched" (never on "incomplete", "unavailable", or "error").
+            if (items.length === matches.length && items.every((r) => r.status === "not_matched")) {
+              return { outcome: "delivered", window: this.toWindowInfo(matches[0]) };
+            }
+          } else {
+            const hit = items.find((r) => r.status === "matched");
+            if (hit) {
+              const hitWin = matches.find((m) => m.winId === hit.winId) ?? matches[0];
+              return {
+                outcome: "delivered",
+                window: this.toWindowInfo(hitWin),
+                ...(hit.matched ? { matched: hit.matched } : {}),
+              };
+            }
+          }
+        }
+      } catch (err) {
+        if (err instanceof DeskError && err.code === "CANCELLED") throw err;
+        // Transient helper timeout/error: keep polling until deadline.
+      }
+
+      const rem = deadline - Date.now();
+      if (rem <= 0) break;
+      await sleep(Math.min(pollSleepMs, rem));
     }
 
     return {
       outcome: "refused",
       code: "WAIT_TIMEOUT",
-      detail: `Window wait condition not met within ${timeoutMs}ms`,
+      detail: wantSemantic
+        ? `Desktop semantic wait condition (${[opts.role ? `role=${opts.role}` : "", opts.text ? `text=${JSON.stringify(opts.text)}` : "", opts.gone ? "gone=true" : ""].filter(Boolean).join(", ")}) not met within ${timeoutMs}ms`
+        : `Window wait condition not met within ${timeoutMs}ms`,
     };
   }
 
@@ -1122,11 +1459,20 @@ export class DesktopWindowManager {
     }
 
     const failedUnits = new Set<string>();
-    for (const unit of units) {
+    const unitList = [...units];
+    if (unitList.length > 0) {
       try {
-        await this.exec.runFile("systemctl", ["--user", "stop", unit], { timeoutMs: 3000 });
+        await this.exec.runFile("systemctl", ["--user", "stop", ...unitList], {
+          timeoutMs: 4000,
+        });
       } catch {
-        failedUnits.add(unit);
+        for (const unit of unitList) {
+          try {
+            await this.exec.runFile("systemctl", ["--user", "stop", unit], { timeoutMs: 3000 });
+          } catch {
+            failedUnits.add(unit);
+          }
+        }
       }
     }
 

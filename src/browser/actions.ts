@@ -1,8 +1,8 @@
-import { readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CdpClient } from "./cdp.ts";
 import type { ActionResult } from "../shared/protocol.ts";
-import { ensureDir, sanitizeFilename, sleep } from "../shared/util.ts";
+import { ensureDir, pruneOldShots, sanitizeFilename, sleep } from "../shared/util.ts";
 
 interface KeySpec {
   key: string;
@@ -769,22 +769,6 @@ export async function captureScreenshot(
     path: filePath,
     ...(opts.includeBase64 ? { base64: res.data } : {}),
   };
-}
-
-const SHOT_MAX_AGE_MS = 24 * 3_600_000;
-
-function pruneOldShots(shotsDir: string): void {
-  const cutoff = Date.now() - SHOT_MAX_AGE_MS;
-  try {
-    for (const name of readdirSync(shotsDir)) {
-      // Only our own auto-named files (`<epochMs>-<tabId>.png`), in case shotsDir points at a user folder.
-      if (!/^\d{13}-[A-Za-z0-9._-]+\.png$/.test(name)) continue;
-      const file = join(shotsDir, name);
-      try {
-        if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
-      } catch {}
-    }
-  } catch {}
 }
 
 export async function setViewport(

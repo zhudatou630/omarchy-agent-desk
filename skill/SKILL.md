@@ -1,6 +1,6 @@
 ---
 name: agent-desk
-description: Control the Omarchy Agent Desk browser and Wayland/Hyprland desktop daemon (`desk` CLI) for web tasks (JavaScript, logged-in sessions, interactive clicks/forms, screenshots, localhost frontend testing) and native desktop apps (silent background launch in `special:agent`, `grim -T` per-window screenshots, targeted keyboard/text input, clipboard). Never steals user focus; user toggles `special:agent` anytime with Super+Alt+A.
+description: Control the Omarchy Agent Desk browser and Wayland/Hyprland desktop daemon (`desk` CLI) for web tasks (JavaScript, logged-in sessions, interactive clicks/forms, screenshots, localhost frontend testing) and native desktop apps (silent background launch in `special:agent`, AT-SPI `@uN` UI snapshots, zero-focus semantic click & Unicode fill, `grim -T` per-window screenshots, targeted keyboard/text input, clipboard). Never steals user focus; user toggles `special:agent` anytime with Super+Alt+A.
 ---
 
 # Agent Desk (`desk`)
@@ -24,12 +24,16 @@ desk -s mytask snap [-i] [--max N]             # AXTree snapshot with stable @eN
 desk -s mytask shot [out.png] [--full]         # save PNG and print path (inspect with read_file)
 desk -s mytask --ephemeral console --errors    # console errors, uncaught exceptions, HTTP >= 400
 
-# Native Wayland / Hyprland Desktop (Phase 2a)
+# Native Wayland / Hyprland Desktop (Phase 2a + 2b AT-SPI)
 desk wins --all                                # list desktop windows (omit --all for Space's windows)
 desk -s mytask win launch --float --size 1280x800 -- ./build/myapp --arg
+desk -s mytask win read [--max N]              # AT-SPI visible semantic text (incl. active dialogs)
+desk -s mytask win snap [-i] [--max N]         # AT-SPI semantic tree with stable @uN refs + bounds
+desk -s mytask win click @u3                   # AT-SPI Action/Selection background click (zero focus theft)
+desk -s mytask win fill @u1 "你好"              # AT-SPI EditableText/Value background Unicode fill (--submit on Qt6)
 desk -s mytask win shot [out.png]              # grim -T background window PNG (zero focus theft!)
 desk -s mytask win key Control+n               # send key/chord to window without stealing focus
-desk -s mytask win type "hello" --submit       # background ASCII typing (--focus for Unicode/CJK)
+desk -s mytask win type "hello" --submit       # background ASCII typing (--focus for wtype Unicode)
 desk -s mytask win close                       # close Space's active desktop window
 desk clip get | desk clip set "text" [--sensitive] | desk clip clear
 
@@ -71,16 +75,20 @@ EOF
 
 - `desktop.launch(cmd, args?, { cwd?, env?, enableIme?, float?, size?, waitWindow?, timeoutMs? })` → `{ unit, window }`
 - `desktop.windows({ all? })` | `desktop.use(winId, { claim?, allowForeign? })` | `desktop.close(winId?, { force?, allowForeign? })`
-- `desktop.wait({ winId?, appClass?, titleContains?, gone?, all?, allowForeign?, timeMs?, timeoutMs? })`
+- `desktop.wait({ winId?, appClass?, titleContains?, text?, role?, gone?, all?, allowForeign?, timeMs?, timeoutMs? })`
+- `desktop.read({ maxChars?, winId?, allowForeign? })` → `{ winId, space, class, title, text, truncated }` (AT-SPI visible text + active dialogs; inspecting unlaunched `human`/Electron apps lazily enables session `org.a11y.Status.IsEnabled`)
+- `desktop.snapshot({ interactiveOnly?, maxNodes?, winId?, allowForeign? })` → `{ winId, space, class, title, truncated, nodeCount, text, refs }` with daemon-wide `@uN` refs (`{ ref, role, name, value?, enabled, disabled?, checked?, focused?, expanded?, selected?, editable?, actions?, bounds?, description? }`)
+- `desktop.click(ref, { action?, winId?, allowForeign? })` — zero-focus background AT-SPI `Action` / `Selection` trigger (`STALE_REF`, `DISABLED`, `NO_ACTION`, `ACTION_FAILED`)
+- `desktop.fill(ref, text, { clear?, submit?, winId?, allowForeign? })` — zero-focus background Unicode/Chinese fill via AT-SPI `EditableText` / numeric `Value`, verifying readback (`VALUE_MISMATCH`, `NOT_EDITABLE`, `INVALID_VALUE`, `SUBMIT_UNAVAILABLE`)
 - `desktop.shot({ winId?, output?, region?, scale?, outPath?, allowForeign? })` → `{ path, target, winId?, title? }`
 - `desktop.key(key, { winId?, allowForeign? })` — targeted `send_key_state` (never steals focus)
-- `desktop.type(text, { winId?, delayMs?, submit?, focus?, allowForeign? })` — background ASCII; pass `focus: true` for Unicode/CJK (`wtype`)
+- `desktop.type(text, { winId?, delayMs?, submit?, focus?, allowForeign? })` — background ASCII; prefer `desktop.fill('@uN', text)` for zero-focus Unicode/CJK, or pass `focus: true` (`wtype`)
 - `desktop.configure({ winId?, resize?, move?, workspace?, silent?, float?, fullscreen?, center?, focus?, allowForeign? })` | `desktop.focus({ winId?, allowForeign? })`
-- `desktop.clipboard({ action?, text?, sensitive?, primary? })` —mutating user (`human`) windows requires `allowForeign: true` (`--allow-foreign`)
+- `desktop.clipboard({ action?, text?, sensitive?, primary? })` — mutating user (`human`) windows requires `allowForeign: true` (`--allow-foreign`)
 
 **Error & Ref semantics in `desk run`**:
-- Refused actions (`STALE_REF`, `COVERED`, `DISABLED`, `VALUE_MISMATCH`, `WAIT_TIMEOUT`, `EVAL_EXCEPTION`, `SCREENSHOT_TIMEOUT`) **throw an `Error` with `err.code`** — catch with `try/catch` when expected.
-- `@eN` refs are **stable per DOM node** across snapshots on the same page and invalidate cleanly on navigation.
+- Refused actions (`STALE_REF`, `COVERED`, `DISABLED`, `NO_ACTION`, `NOT_EDITABLE`, `INVALID_VALUE`, `VALUE_MISMATCH`, `SUBMIT_UNAVAILABLE`, `WAIT_TIMEOUT`, `EVAL_EXCEPTION`, `SCREENSHOT_TIMEOUT`) **throw an `Error` with `err.code`** — catch with `try/catch` when expected.
+- Browser `@eN` refs are stable per DOM node on a tab; desktop `@uN` refs are daemon-wide monotonic per AT-SPI widget and cleaned up automatically when the window closes.
 
 ## Human-in-the-Loop & Safety Rules
 

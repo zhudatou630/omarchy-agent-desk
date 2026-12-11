@@ -42,6 +42,10 @@ MCP (`src/mcp/http.ts`)  ── Streamable HTTP (http://127.0.0.1:19888/mcp) ─
 9. **Compositor-atomic `hl.timer` key-up + IME isolation + `wl-copy` stdio (`src/hyprland/input.ts`, `clipboard.ts`)**:
    - Schedule `send_key_state` key-up via `hl.timer` inside the same `hyprctl eval` as key-down (Hyprland #14099) so keys never stick on timeout/crash. Default launched apps to `GTK_IM_MODULE=simple QT_IM_MODULE=none XMODIFIERS=@im=none` so `fcitx5` Pinyin does not hijack background ASCII typing. Spawn `wl-copy` with `stdio: ["pipe", "ignore", "ignore"]` so its forked background paste server never wedges Node pipes.
 
+10. **Compositor `hl.on("window.open")` secondary-dialog containment + AT-SPI isolation (`hypr/agent-desk.lua`, `src/hyprland/atspi.ts`)**:
+    - `hl.on("window.open", ...)` checks `/proc/<pid>/cgroup` for `agent-desk-app-*.scope` so secondary child dialogs are tagged `+agent-desk` and moved silently into `special:agent` on the exact open tick without flashing on the active workspace.
+    - `atspi-helper.py` lazily enables `org.a11y.Status.IsEnabled` only when a target app is missing from the AT-SPI bus, and filters `Atspi.get_desktop(0)` by `get_process_id()` before querying app nodes (immune to frozen unrelated apps). `DesktopWindowManager` (`src/hyprland/windows.ts`) maintains daemon-wide monotonic `@uN` refs and blocks AT-SPI reads and writes against `omarchy-agent-chrome` (`PROTECTED_BROWSER_WINDOW`) and `polkit`/`hyprlock` (`PROTECTED_WINDOW`).
+
 ## Security & Ownership Invariants
 
 - **Loopback HTTP is an attack surface** (any web page, incl. the agent's own Chrome, can POST to 127.0.0.1): `checkLocalRequest` in `src/daemon/server.ts` must keep rejecting non-loopback `Host`, foreign `Origin`, and non-`application/json` POSTs. Do not add unauthenticated HTTP endpoints (the old `/rpc` was removed); the CLI uses the 0600 Unix socket.
@@ -93,7 +97,7 @@ desk stop-browser
 
 - **Phase 1 (Done)** — Browser Control: Dual Chrome (`workspace` persistent headed in `special:agent` + `ephemeral` headless), raw CDP, per-Space tab isolation, `@eN` AXTree snapshots, telemetry, `desk run` worker batching, CLI & `/mcp`.
 - **Phase 2a (Done)** — Wayland / Hyprland Desktop Foundation: Silent `special:agent` app launch (`systemd-run --user --scope` cgroup tracking + `stableId` `wN` keying), `grim -T` zero-focus-theft per-window screenshots, targeted `send_key_state` keys/ASCII + `--focus` `wtype` Unicode, `wl-paste`/`wl-copy` clipboard across CLI, `desk run` (`desktop.*`), and `/mcp` (`desktop_*`).
-- **Phase 2b (Next)** — AT-SPI 2.0 Semantic UI Tree & Actions (`src/hyprland/atspi.ts`): Window-to-AT-SPI frame matching, `desktop.snapshot` (`@uN` refs) & `desktop.read`, and zero-focus-theft background `desktop.click` (`Action`) & `desktop.fill` (`EditableText` / `Value` for unfocused Unicode/CJK input).
+- **Phase 2b (Done)** — AT-SPI 2.0 Semantic UI Tree & Actions (`src/hyprland/atspi.ts`, `src/hyprland/atspi-helper.py`): Window-to-AT-SPI bipartite frame matching, `desktop.snapshot` (`@uN` refs) & `desktop.read`, semantic `desktop.wait`, and zero-focus-theft background `desktop.click` (`Action`/`Selection`) & `desktop.fill` (`EditableText` / `Value` for unfocused Unicode/CJK input).
 - **Phase 3 (On-Demand Enhancements — build as needed)**:
   1. **Coordinate Pointer Fallback (`desktop.clickAt`)**: Window-relative `(x, y)` click/scroll fallback paired with `grim -T` visual inspection for custom-drawn / XWayland / Canvas / QML surfaces that do not expose AT-SPI nodes (e.g. FTNN charts, embedded mini-apps).
   2. **Browser File Upload & Download Helpers (`page.upload` / downloads)**: Direct CDP `DOM.setFileInputFiles` on `@eN` file inputs (bypassing OS `xdg-desktop-portal` file chooser dialogs) plus per-Space download directory tracking.

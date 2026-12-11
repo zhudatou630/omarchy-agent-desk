@@ -1,5 +1,5 @@
 import type { DeskConfig } from "../shared/config.ts";
-import type { BrowserMode, SnapshotResult } from "../shared/protocol.ts";
+import type { BrowserMode, SnapshotResult, WindowInfo } from "../shared/protocol.ts";
 import { isAbsolute } from "node:path";
 import { normalizeSpaceName, sleep } from "../shared/util.ts";
 import { DeskError } from "../shared/errors.ts";
@@ -49,6 +49,13 @@ import {
   getClipboard,
   setClipboard,
 } from "../hyprland/clipboard.ts";
+import {
+  captureDesktopSnapshot,
+  clickDesktopRef,
+  fillDesktopRef,
+  normalizeUiRef,
+  readDesktopWindowText,
+} from "../hyprland/atspi.ts";
 
 export { DeskError };
 
@@ -313,6 +320,40 @@ export class DeskCore {
       );
     }
     return backendNodeId;
+  }
+
+  private async resolveReadableDesktopWindow(
+    space: string,
+    winId: string | undefined,
+    allowForeign: boolean,
+    signal?: AbortSignal,
+  ): Promise<WindowInfo> {
+    let win = await this.desktop.resolveTargetWindow(space, {
+      winId,
+      forMutation: false,
+      allowForeign,
+    });
+    while (win.space !== space && this.queue.isPaused) {
+      await this.queue.waitIfPaused(true, undefined, signal);
+      // Re-resolve and re-authorize after human takeover ends (window may have closed or changed owner).
+      win = await this.desktop.resolveTargetWindow(space, {
+        winId,
+        forMutation: false,
+        allowForeign,
+      });
+    }
+    return win;
+  }
+
+  private staleDesktopRefResult(win: WindowInfo, ref: string) {
+    return {
+      outcome: "refused" as const,
+      winId: win.winId,
+      title: win.title,
+      ref,
+      code: "STALE_REF",
+      detail: `Ref '${ref}' is unknown or stale on window '${win.winId}'. Run desktop.snapshot first.`,
+    };
   }
 
   /**
@@ -832,13 +873,145 @@ export class DeskCore {
               : typeof params.title === "string"
                 ? params.title
                 : undefined,
+          text: typeof params.text === "string" && params.text ? params.text : undefined,
+          role: typeof params.role === "string" && params.role ? params.role : undefined,
           gone: params.gone === true,
           all: params.all === true,
           allowForeign: params.allowForeign === true,
           timeMs: typeof params.timeMs === "number" ? params.timeMs : undefined,
           timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
           signal: ctx.signal,
+          waitIfPaused: async () => {
+            if (!this.queue.isPaused) return false;
+            await this.queue.waitIfPaused(true, undefined, ctx.signal);
+            return true;
+          },
         });
+      }
+
+      case "desktop.snapshot": {
+        const winId = typeof params.winId === "string" && params.winId ? params.winId : undefined;
+        return await runDesktop(async () => {
+          const win = await this.resolveReadableDesktopWindow(
+            space,
+            winId,
+            params.allowForeign === true,
+            ctx.signal,
+          );
+          const matchCtx = this.desktop.getAtspiMatchContext(win);
+          return await captureDesktopSnapshot(
+            win,
+            {
+              ...matchCtx,
+              interactiveOnly: params.interactiveOnly === true,
+              maxNodes: typeof params.maxNodes === "number" ? params.maxNodes : undefined,
+              allocateRef: (nodeKey) => this.desktop.allocateUiRef(win.winId, nodeKey),
+              storeSnapshot: (refTargets) =>
+                this.desktop.storeWindowSnapshotRefs(win.winId, refTargets),
+              signal: ctx.signal,
+            },
+            this.desktop.getAtspiRunner(),
+          );
+        });
+      }
+
+      case "desktop.read": {
+        const winId = typeof params.winId === "string" && params.winId ? params.winId : undefined;
+        return await runDesktop(async () => {
+          const win = await this.resolveReadableDesktopWindow(
+            space,
+            winId,
+            params.allowForeign === true,
+            ctx.signal,
+          );
+          const matchCtx = this.desktop.getAtspiMatchContext(win);
+          return await readDesktopWindowText(
+            win,
+            {
+              ...matchCtx,
+              maxChars: typeof params.maxChars === "number" ? params.maxChars : 16_000,
+              signal: ctx.signal,
+            },
+            this.desktop.getAtspiRunner(),
+          );
+        });
+      }
+
+      case "desktop.click": {
+        normalizeUiRef(params.ref);
+        return await runDesktop(
+          async () => {
+            const { win, ref, entry } = await this.desktop.resolveAtspiActionTarget(space, {
+              winId: typeof params.winId === "string" && params.winId ? params.winId : undefined,
+              ref: params.ref,
+              allowForeign: params.allowForeign === true,
+            });
+            if (!entry) {
+              return this.staleDesktopRefResult(win, ref);
+            }
+            const matchCtx = this.desktop.getAtspiMatchContext(win);
+            const res = await clickDesktopRef(
+              win,
+              entry,
+              {
+                ...matchCtx,
+                action:
+                  typeof params.action === "string" && params.action.trim()
+                    ? params.action.trim()
+                    : undefined,
+                signal: ctx.signal,
+              },
+              this.desktop.getAtspiRunner(),
+            );
+            if (res.outcome === "delivered") {
+              await sleep(40);
+              await this.desktop.syncWindows().catch(() => {});
+            }
+            return res;
+          },
+          { respectPause: true },
+        );
+      }
+
+      case "desktop.fill": {
+        normalizeUiRef(params.ref);
+        if (typeof params.text !== "string") {
+          throw new DeskError("INVALID_PARAMS", "Missing or non-string 'text'");
+        }
+        const text = params.text;
+        const submit = params.submit === true;
+        return await runDesktop(
+          async () => {
+            const { win, ref, entry } = await this.desktop.resolveAtspiActionTarget(space, {
+              winId: typeof params.winId === "string" && params.winId ? params.winId : undefined,
+              ref: params.ref,
+              allowForeign: params.allowForeign === true,
+            });
+            if (!entry) {
+              return this.staleDesktopRefResult(win, ref);
+            }
+            const matchCtx = this.desktop.getAtspiMatchContext(win);
+            const res = await fillDesktopRef(
+              win,
+              entry,
+              text,
+              {
+                ...matchCtx,
+                clear: params.clear !== false,
+                submit,
+                signal: ctx.signal,
+              },
+              this.desktop.getAtspiRunner(),
+              this.desktop.getExec(),
+            );
+            if (res.outcome === "delivered" && submit) {
+              await sleep(40);
+              await this.desktop.syncWindows().catch(() => {});
+            }
+            return res;
+          },
+          { respectPause: true },
+        );
       }
 
       case "desktop.shot": {
@@ -876,14 +1049,12 @@ export class DeskCore {
               );
             }
 
-            const win = await this.desktop.resolveTargetWindow(space, {
+            const win = await this.resolveReadableDesktopWindow(
+              space,
               winId,
-              forMutation: false,
-              allowForeign: params.allowForeign === true,
-            });
-            if (win.space !== space) {
-              await this.queue.waitIfPaused(true, undefined, ctx.signal);
-            }
+              params.allowForeign === true,
+              ctx.signal,
+            );
             return await captureDesktopShot(
               this.config.shotsDir,
               {
@@ -900,8 +1071,10 @@ export class DeskCore {
       }
 
       case "desktop.key": {
-        const key = String(params.key || "").trim();
-        if (!key) throw new DeskError("INVALID_PARAMS", "Missing 'key'");
+        const rawKey = typeof params.key === "string" ? params.key : "";
+        if (!rawKey || (rawKey !== " " && !rawKey.trim())) {
+          throw new DeskError("INVALID_PARAMS", "Missing 'key'");
+        }
         return await runDesktop(
           async () => {
             const win = await this.desktop.resolveTargetWindow(space, {
@@ -909,7 +1082,7 @@ export class DeskCore {
               forMutation: true,
               allowForeign: params.allowForeign === true,
             });
-            return await pressWindowKey(win, key, this.desktop.getExec());
+            return await pressWindowKey(win, rawKey, this.desktop.getExec());
           },
           { respectPause: true },
         );
@@ -1008,7 +1181,9 @@ export class DeskCore {
         const exec = this.desktop.getExec();
 
         if (action === "get") {
-          return await getClipboard({ primary }, exec);
+          return await runSeat(async () => await getClipboard({ primary }, exec), {
+            respectPause: true,
+          });
         }
         if (action === "set") {
           if (params.text === undefined || params.text === null) {
@@ -1066,6 +1241,10 @@ export class DeskCore {
           launch: (cmd, args, opts) => call("desktop.launch", { cmd, args, ...opts }),
           use: (winId, opts) => call("desktop.use", { winId, ...opts }),
           wait: (opts) => call("desktop.wait", { ...opts }),
+          snapshot: (opts) => call("desktop.snapshot", { ...opts }),
+          read: (opts) => call("desktop.read", { ...opts }),
+          click: (ref, opts) => call("desktop.click", { ref, ...opts }),
+          fill: (ref, text, opts) => call("desktop.fill", { ref, text, ...opts }),
           shot: (opts) => call("desktop.shot", { ...opts }),
           key: (key, opts) => call("desktop.key", { key, ...opts }),
           type: (text, opts) => call("desktop.type", { text, ...opts }),

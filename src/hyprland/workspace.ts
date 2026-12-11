@@ -1,8 +1,4 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { luaQuote } from "./exec.ts";
-
-const execFileAsync = promisify(execFile);
+import { defaultDesktopExec, luaQuote, type DesktopExec } from "./exec.ts";
 
 export interface AgentWindowState {
   hyprlandAvailable: boolean;
@@ -27,39 +23,38 @@ interface HyprMonitor {
   specialWorkspace?: { id: number; name: string };
 }
 
-export async function isHyprlandAvailable(): Promise<boolean> {
-  if (!process.env.HYPRLAND_INSTANCE_SIGNATURE) return false;
-  try {
-    await execFileAsync("hyprctl", ["activeworkspace", "-j"], { timeout: 1500 });
-    return true;
-  } catch {
-    return false;
-  }
+export async function isHyprlandAvailable(exec: DesktopExec = defaultDesktopExec): Promise<boolean> {
+  return await exec.isHyprlandAvailable();
 }
 
 export async function launchInSpecialWorkspace(
   shellCommand: string,
   workspace = "special:agent",
+  exec: DesktopExec = defaultDesktopExec,
 ): Promise<boolean> {
-  if (!(await isHyprlandAvailable())) return false;
+  if (!(await exec.isHyprlandAvailable())) return false;
   const lua = `hl.exec_cmd(${luaQuote(shellCommand)}, { workspace = ${luaQuote(`${workspace} silent`)} })`;
-  const { stdout } = await execFileAsync("hyprctl", ["eval", lua], { timeout: 3000 });
+  const { stdout } = await exec.runFile("hyprctl", ["eval", lua], { timeoutMs: 3000 });
   return stdout.trim() === "ok";
 }
 
-export async function toggleSpecialWorkspace(workspace = "special:agent"): Promise<boolean> {
-  if (!(await isHyprlandAvailable())) return false;
+export async function toggleSpecialWorkspace(
+  workspace = "special:agent",
+  exec: DesktopExec = defaultDesktopExec,
+): Promise<boolean> {
+  if (!(await exec.isHyprlandAvailable())) return false;
   const shortName = workspace.startsWith("special:") ? workspace.slice("special:".length) : workspace;
   const lua = `hl.dispatch(hl.dsp.workspace.toggle_special(${luaQuote(shortName)}))`;
-  const { stdout } = await execFileAsync("hyprctl", ["eval", lua], { timeout: 3000 });
+  const { stdout } = await exec.runFile("hyprctl", ["eval", lua], { timeoutMs: 3000 });
   return stdout.trim() === "ok";
 }
 
 export async function getAgentWindowState(
   chromeClass: string,
   hyprWorkspace = "special:agent",
+  exec: DesktopExec = defaultDesktopExec,
 ): Promise<AgentWindowState> {
-  if (!(await isHyprlandAvailable())) {
+  if (!(await exec.isHyprlandAvailable())) {
     return {
       hyprlandAvailable: false,
       windowOpen: false,
@@ -70,9 +65,9 @@ export async function getAgentWindowState(
 
   try {
     const [clientsRes, activeRes, monitorsRes] = await Promise.all([
-      execFileAsync("hyprctl", ["clients", "-j"], { timeout: 2000 }),
-      execFileAsync("hyprctl", ["activewindow", "-j"], { timeout: 2000 }),
-      execFileAsync("hyprctl", ["monitors", "-j"], { timeout: 2000 }),
+      exec.runFile("hyprctl", ["clients", "-j"], { timeoutMs: 2000 }),
+      exec.runFile("hyprctl", ["activewindow", "-j"], { timeoutMs: 2000 }),
+      exec.runFile("hyprctl", ["monitors", "-j"], { timeoutMs: 2000 }),
     ]);
 
     const clients = JSON.parse(clientsRes.stdout || "[]") as HyprClient[];
@@ -113,17 +108,18 @@ export async function notifyHuman(
   title: string,
   body: string,
   urgency: "low" | "normal" | "critical" = "normal",
+  exec: DesktopExec = defaultDesktopExec,
 ): Promise<boolean> {
   try {
-    await execFileAsync(
+    await exec.runFile(
       "omarchy-notification-send",
       ["-u", urgency, `${title}: ${body}`],
-      { timeout: 2000 },
+      { timeoutMs: 2000 },
     );
     return true;
   } catch {
     try {
-      await execFileAsync("notify-send", ["-u", urgency, title, body], { timeout: 2000 });
+      await exec.runFile("notify-send", ["-u", urgency, title, body], { timeoutMs: 2000 });
       return true;
     } catch {
       return false;

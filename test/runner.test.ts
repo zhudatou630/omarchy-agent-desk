@@ -112,18 +112,21 @@ describe("runDeskScript", () => {
        try { await page.click("@e1"); } catch (e) { errs.push({ code: e.code, msg: e.message }); }
        try { await page.read({ max: 100 }); } catch (e) { errs.push({ code: e.code, msg: e.message }); }
        try { await page.console({ errorsOnly: true }); } catch (e) { errs.push({ code: e.code, msg: e.message }); }
+       try { await page.read("not-an-object"); } catch (e) { errs.push({ code: e.code, msg: e.message }); }
        return errs;`,
       api,
       meta,
     );
     const errs = out.result as Array<{ code: string; msg: string }>;
-    assert.equal(errs.length, 3);
+    assert.equal(errs.length, 4);
     assert.equal(errs[0].code, "COVERED");
     assert.match(errs[0].msg, /div\.modal/);
     assert.equal(errs[1].code, "INVALID_PARAMS");
     assert.match(errs[1].msg, /Did you mean 'maxChars'\?/);
     assert.equal(errs[2].code, "INVALID_PARAMS");
     assert.match(errs[2].msg, /Did you mean 'onlyErrors'\?/);
+    assert.equal(errs[3].code, "INVALID_PARAMS");
+    assert.match(errs[3].msg, /expected an object/);
   });
 
   it("isolates desktop.* from page.* in the same script and validates desktop option keys", async () => {
@@ -143,6 +146,16 @@ describe("runDeskScript", () => {
             detail: "Pass focus=true",
           };
         }
+        if (name === "click" && args[0] === "@u9") {
+          return {
+            outcome: "refused",
+            winId: "w1",
+            title: "App",
+            ref: "@u9",
+            code: "DISABLED",
+            detail: "Button is disabled",
+          };
+        }
         return { outcome: "delivered", method: `desktop.${name}`, args };
       };
     }
@@ -150,9 +163,15 @@ describe("runDeskScript", () => {
     const out = await runDeskScript(
       `await page.type("web-text");
        await desktop.launch("foot", { float: true, size: [800, 600] });
+       await desktop.snapshot({ interactiveOnly: true, maxNodes: 50 });
+       await desktop.read({ maxChars: 2000 });
+       await desktop.fill("@u1", "你好 Omarchy", { clear: true, submit: true });
+       await desktop.wait({ text: "已完成", role: "label", timeoutMs: 3000 });
        await desktop.type("ascii-text", { submit: true });
        const errs = [];
        try { await desktop.type("你好"); } catch (e) { errs.push(e.code); }
+       try { await desktop.click("@u9"); } catch (e) { errs.push(e.code); }
+       try { await desktop.snapshot({ max: 20 }); } catch (e) { errs.push(e.message); }
        try { await desktop.wait({ class: "foot" }); } catch (e) { errs.push(e.message); }
        await desktop.close({ force: true });
        return errs;`,
@@ -164,13 +183,23 @@ describe("runDeskScript", () => {
     assert.deepEqual(pageCalls, ["type"]);
     assert.equal(desktopCalls[0].name, "launch");
     assert.deepEqual(desktopCalls[0].args, ["foot", [], { float: true, size: [800, 600] }]);
-    assert.equal(desktopCalls[1].name, "type");
-    assert.deepEqual(desktopCalls[1].args, ["ascii-text", { submit: true }]);
-    assert.equal(desktopCalls[3].name, "close");
-    assert.deepEqual(desktopCalls[3].args, [undefined, { force: true }]);
+    assert.equal(desktopCalls[1].name, "snapshot");
+    assert.deepEqual(desktopCalls[1].args, [{ interactiveOnly: true, maxNodes: 50 }]);
+    assert.equal(desktopCalls[2].name, "read");
+    assert.deepEqual(desktopCalls[2].args, [{ maxChars: 2000 }]);
+    assert.equal(desktopCalls[3].name, "fill");
+    assert.deepEqual(desktopCalls[3].args, ["@u1", "你好 Omarchy", { clear: true, submit: true }]);
+    assert.equal(desktopCalls[4].name, "wait");
+    assert.deepEqual(desktopCalls[4].args, [{ text: "已完成", role: "label", timeoutMs: 3000 }]);
+    assert.equal(desktopCalls[5].name, "type");
+    assert.deepEqual(desktopCalls[5].args, ["ascii-text", { submit: true }]);
+    assert.equal(desktopCalls[8].name, "close");
+    assert.deepEqual(desktopCalls[8].args, [undefined, { force: true }]);
 
     const errs = out.result as string[];
     assert.equal(errs[0], "UNICODE_REQUIRES_FOCUS");
-    assert.match(errs[1], /Unknown option 'class' for desktop\.wait\(\)\. Did you mean 'appClass'\?/);
+    assert.equal(errs[1], "DISABLED");
+    assert.match(errs[2], /Unknown option 'max' for desktop\.snapshot\(\)\. Did you mean 'maxNodes'\?/);
+    assert.match(errs[3], /Unknown option 'class' for desktop\.wait\(\)\. Did you mean 'appClass'\?/);
   });
 });
