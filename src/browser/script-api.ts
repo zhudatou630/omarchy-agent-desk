@@ -1,5 +1,5 @@
-// Method names exposed to `desk run` scripts as `desk.<name>(...)` / `page.<name>(...)`.
-// Shared by the daemon side (runner.ts) and the worker side (script-worker.ts).
+// Method names exposed to `desk run` scripts as `desk.<name>(...)` / `page.<name>(...)`
+// and `desktop.<name>(...)`. Shared by the daemon side (runner.ts) and worker side (script-worker.ts).
 export const SCRIPT_API_METHODS = [
   "open",
   "snapshot",
@@ -48,6 +48,89 @@ export interface ScriptDeskApi {
   notifyHuman: (message: string) => Promise<unknown>;
 }
 
+export const DESKTOP_SCRIPT_API_METHODS = [
+  "windows",
+  "launch",
+  "use",
+  "wait",
+  "shot",
+  "key",
+  "type",
+  "configure",
+  "focus",
+  "close",
+  "clipboard",
+] as const;
+
+export type DesktopScriptApiMethod = (typeof DESKTOP_SCRIPT_API_METHODS)[number];
+
+export interface ScriptDesktopApi {
+  windows: (opts?: { all?: boolean }) => Promise<unknown>;
+  launch: (
+    cmd: string,
+    args?: string[],
+    opts?: {
+      cwd?: string;
+      env?: Record<string, string>;
+      enableIme?: boolean;
+      float?: boolean;
+      size?: [number, number];
+      waitWindow?: boolean;
+      timeoutMs?: number;
+    },
+  ) => Promise<unknown>;
+  use: (winId: string, opts?: { claim?: boolean; allowForeign?: boolean }) => Promise<unknown>;
+  wait: (opts?: {
+    winId?: string;
+    appClass?: string;
+    titleContains?: string;
+    gone?: boolean;
+    all?: boolean;
+    allowForeign?: boolean;
+    timeMs?: number;
+    timeoutMs?: number;
+  }) => Promise<unknown>;
+  shot: (opts?: {
+    winId?: string;
+    output?: string;
+    region?: string;
+    scale?: number;
+    outPath?: string;
+    allowForeign?: boolean;
+  }) => Promise<unknown>;
+  key: (key: string, opts?: { winId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  type: (
+    text: string,
+    opts?: {
+      winId?: string;
+      delayMs?: number;
+      submit?: boolean;
+      focus?: boolean;
+      allowForeign?: boolean;
+    },
+  ) => Promise<unknown>;
+  configure: (opts: {
+    winId?: string;
+    resize?: [number, number];
+    move?: [number, number];
+    workspace?: string;
+    silent?: boolean;
+    float?: boolean;
+    fullscreen?: boolean;
+    center?: boolean;
+    focus?: boolean;
+    allowForeign?: boolean;
+  }) => Promise<unknown>;
+  focus: (opts?: { winId?: string; allowForeign?: boolean }) => Promise<unknown>;
+  close: (winId?: string, opts?: { winId?: string; force?: boolean; allowForeign?: boolean }) => Promise<unknown>;
+  clipboard: (opts?: {
+    action?: "get" | "set" | "clear";
+    text?: string;
+    sensitive?: boolean;
+    primary?: boolean;
+  }) => Promise<unknown>;
+}
+
 export interface ScriptOptionSpec {
   argIndex: number;
   keys: readonly string[];
@@ -74,10 +157,50 @@ export const SCRIPT_API_OPTION_SPECS: Partial<Record<ScriptApiMethod, ScriptOpti
   viewport: { argIndex: 2, keys: ["deviceScaleFactor", "mobile", "tabId"], hints: { dpr: "deviceScaleFactor" } },
 };
 
-// Compile-time guard: SCRIPT_API_METHODS and ScriptDeskApi must list the same names.
+export const DESKTOP_SCRIPT_API_OPTION_SPECS: Partial<Record<DesktopScriptApiMethod, ScriptOptionSpec>> = {
+  windows: { argIndex: 0, keys: ["all"] },
+  launch: {
+    argIndex: 2,
+    keys: ["cwd", "env", "enableIme", "float", "size", "waitWindow", "timeoutMs"],
+    hints: { ime: "enableIme", wait: "waitWindow", timeout: "timeoutMs" },
+  },
+  use: { argIndex: 1, keys: ["claim", "allowForeign"], hints: { force: "allowForeign" } },
+  wait: {
+    argIndex: 0,
+    keys: ["winId", "appClass", "titleContains", "gone", "all", "allowForeign", "timeMs", "timeoutMs"],
+    hints: { class: "appClass", title: "titleContains", ms: "timeMs", timeout: "timeoutMs", win: "winId" },
+  },
+  shot: {
+    argIndex: 0,
+    keys: ["winId", "output", "region", "scale", "outPath", "allowForeign"],
+    hints: { path: "outPath", win: "winId" },
+  },
+  key: { argIndex: 1, keys: ["winId", "allowForeign"], hints: { win: "winId", force: "allowForeign" } },
+  type: {
+    argIndex: 1,
+    keys: ["winId", "delayMs", "submit", "focus", "allowForeign"],
+    hints: { delay: "delayMs", win: "winId", force: "allowForeign" },
+  },
+  configure: {
+    argIndex: 0,
+    keys: ["winId", "resize", "move", "workspace", "silent", "float", "fullscreen", "center", "focus", "allowForeign"],
+    hints: { size: "resize", win: "winId" },
+  },
+  focus: { argIndex: 0, keys: ["winId", "allowForeign"], hints: { win: "winId", force: "allowForeign" } },
+  close: { argIndex: 1, keys: ["winId", "force", "allowForeign"], hints: { win: "winId" } },
+  clipboard: { argIndex: 0, keys: ["action", "text", "sensitive", "primary"] },
+};
+
+// Compile-time guards: method lists and API interfaces must list the exact same names.
 type _MissingFromList = Exclude<keyof ScriptDeskApi, ScriptApiMethod>;
 type _MissingFromApi = Exclude<ScriptApiMethod, keyof ScriptDeskApi>;
 export const _scriptApiInSync: [_MissingFromList, _MissingFromApi] extends [never, never] ? true : never = true;
+
+type _MissingDesktopFromList = Exclude<keyof ScriptDesktopApi, DesktopScriptApiMethod>;
+type _MissingDesktopFromApi = Exclude<DesktopScriptApiMethod, keyof ScriptDesktopApi>;
+export const _desktopScriptApiInSync: [_MissingDesktopFromList, _MissingDesktopFromApi] extends [never, never]
+  ? true
+  : never = true;
 
 // Messages between the daemon (parent) and the script worker.
 export type WorkerToParent =

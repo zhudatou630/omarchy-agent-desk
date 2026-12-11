@@ -119,16 +119,17 @@ function readStdin(): Promise<string> {
 }
 
 function printHelp(): void {
-  console.log(`desk — Omarchy Agent Desk CLI (Workspace Chrome in Hyprland special:agent + Ephemeral Headless)
+  console.log(`desk — Omarchy Agent Desk CLI (Workspace Chrome + Wayland/Hyprland Desktop in special:agent)
 
 Global options:
-  -s, --space <name>     Space name for tab isolation (default: $AGENT_DESK_SPACE or $PI_SESSION_ID or 'default')
+  -s, --space <name>     Space name for tab/window isolation (default: $AGENT_DESK_SPACE or $PI_SESSION_ID or 'default')
   -m, --mode <mode>      workspace (default, headed in special:agent) | ephemeral (headless localhost/dev)
-  -t, --tab <tabId>      Target specific tabId (e.g. t1)
+  -t, --tab <tabId>      Target specific browser tabId (e.g. t1)
+  -w, --win <winId>      Target specific desktop winId (e.g. w1)
   --ephemeral            Shorthand for --mode ephemeral
   --json                 Print raw JSON output
 
-Commands:
+Browser commands:
   status                              Show daemon, browser, Hyprland, and Spaces status
   open <url> [--new]                  Navigate active tab (or new tab) to URL
   snap [-i] [--max N]                 Capture compact AXTree snapshot with @eN refs
@@ -142,55 +143,444 @@ Commands:
   scroll [--y N] [--x N] [--ref @eN]
   eval <js-expr | --stdin>            Evaluate JS in page and print result
   wait [--ms N] [--text S] [--url S] [--selector S] [--timeout N]
-  shot [out.png] [--full]             Capture screenshot and print saved PNG path
+  shot [out.png] [--full]             Capture browser tab screenshot and print saved PNG path
   console [--errors] [--limit N] [--clear]
   viewport <w> <h> [--mobile] [--dpr N]
   tabs [--all]                        List tabs in Space (or all tabs)
   tab new [url] | tab use <id> [--claim] | tab close [id]
+
+Desktop commands (Wayland / Hyprland):
+  wins [--all]                        List desktop windows in Space (or all desktop windows)
+  win launch [--float] [--size WxH] [--cwd DIR] [--ime] [--no-wait] -- <cmd> [args...]
+  win use <wN> [--claim] [--allow-foreign]
+  win wait [--win wN] [--class APP_ID] [--title SUBSTR] [--gone] [--all] [--timeout N]
+  win shot [out.png] [--win wN] [--output NAME] [--region "X,Y WxH"] [--scale N]
+  win key <chord> [--win wN] [--allow-foreign]
+  win type <text> [--win wN] [--submit] [--focus] [--allow-foreign]
+  win resize <w> <h> [--win wN] [--allow-foreign]
+  win move [--x X --y Y] [--workspace WS [--follow]] [--win wN] [--allow-foreign]
+  win state [--float [true|false]] [--fullscreen [true|false]] [--center] [--win wN] [--allow-foreign]
+  win focus [wN] [--allow-foreign]
+  win close [wN] [--allow-foreign] [--force]
+  clip [get | set <text | --stdin> [--sensitive] | clear] [--primary]
+
+Shared & lifecycle commands:
   spaces | space close [name]
-  run [file.js | --code "..." | --stdin]   Run multi-step async JS script in 1 round-trip
+  run [file.js | --code "..." | --stdin]   Run multi-step async JS script (page.* + desktop.*)
   notify <message> [--pause]          Notify user on desktop (Super+Alt+A to inspect/take over)
   toggle                              Toggle Hyprland special:agent drawer
-  pause [reason] | resume             Pause/resume page actions (input, navigation, eval, screenshots)
+  pause [reason] | resume             Pause/resume mutating actions
   stop-browser                        Stop browser for selected mode`);
 }
 
 interface ParsedGlobal {
   mode: BrowserMode;
+  modeExplicit: boolean;
   space: string;
   tabId?: string;
+  winId?: string;
   json: boolean;
   rest: string[];
 }
 
 function parseGlobalFlags(argv: string[]): ParsedGlobal {
   let mode: BrowserMode = "workspace";
+  let modeExplicit = false;
   let space = defaultSpace();
   let tabId: string | undefined;
+  let winId: string | undefined;
   let json = false;
   const rest: string[] = [];
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (a === "--") {
+      // Preserve `--` and everything after it verbatim for `desk win launch -- <cmd> [args...]`.
+      rest.push(...argv.slice(i));
+      break;
+    }
     if (a === "--json") {
       json = true;
     } else if (a === "--ephemeral") {
       mode = "ephemeral";
+      modeExplicit = true;
     } else if ((a === "--mode" || a === "-m") && argv[i + 1]) {
       const raw = argv[++i];
       if (raw !== "workspace" && raw !== "ephemeral") {
         throw new Error(`Invalid --mode '${raw}' (expected workspace or ephemeral)`);
       }
       mode = raw;
+      modeExplicit = true;
     } else if ((a === "--space" || a === "-s") && argv[i + 1]) {
       space = argv[++i];
     } else if ((a === "--tab" || a === "-t") && argv[i + 1]) {
       tabId = argv[++i];
+    } else if ((a === "--win" || a === "-w") && argv[i + 1]) {
+      winId = argv[++i];
     } else {
       rest.push(a);
     }
   }
-  return { mode, space, tabId, json, rest };
+  return { mode, modeExplicit, space, tabId, winId, json, rest };
+}
+
+function parseSizeWxH(raw: string): [number, number] {
+  const m = /^(\d+)x(\d+)$/i.exec(raw.trim());
+  if (!m) throw new Error(`Invalid --size '${raw}' (expected WxH, e.g. 1280x800)`);
+  return [Number(m[1]), Number(m[2])];
+}
+
+function parseOptionalBoolFlag(args: string[], idx: number): { value: boolean; consumedNext: boolean } {
+  const next = args[idx + 1];
+  if (next === "true" || next === "1") return { value: true, consumedNext: true };
+  if (next === "false" || next === "0") return { value: false, consumedNext: true };
+  return { value: true, consumedNext: false };
+}
+
+async function parseClipArgs(
+  args: string[],
+  base: Record<string, unknown>,
+): Promise<{ method: string; params: Record<string, unknown> }> {
+  const primary = args.includes("--primary");
+  const sensitive = args.includes("--sensitive");
+  const useStdin = args.includes("--stdin");
+  const filtered = args.filter(
+    (a) => a !== "--primary" && a !== "--sensitive" && a !== "--stdin",
+  );
+  const sub = filtered[0] || "get";
+
+  if (sub === "get") {
+    return { method: "desktop.clipboard", params: { ...base, action: "get", primary } };
+  }
+  if (sub === "clear") {
+    return { method: "desktop.clipboard", params: { ...base, action: "clear", primary } };
+  }
+  if (sub === "set") {
+    const rest = filtered.slice(1);
+    if (!useStdin && rest.length === 0 && process.stdin.isTTY) {
+      throw new Error("Usage: desk clip set <text> [--sensitive] (or pipe stdin / pass --stdin)");
+    }
+    const text = useStdin || rest.length === 0 ? await readStdin() : rest.join(" ");
+    return {
+      method: "desktop.clipboard",
+      params: { ...base, action: "set", text, sensitive, primary },
+    };
+  }
+  throw new Error(`Unknown clip subcommand '${sub}' (expected get, set, or clear)`);
+}
+
+async function parseDesktopCommand(
+  args: string[],
+  base: Record<string, unknown>,
+  globalWinId?: string,
+): Promise<{ method: string; params: Record<string, unknown> }> {
+  const sub = args[0];
+  const rest = args.slice(1);
+  const desktopBase: Record<string, unknown> = {
+    ...base,
+    ...(globalWinId ? { winId: globalWinId } : {}),
+  };
+
+  if (!sub || sub === "list" || sub === "windows") {
+    return {
+      method: "desktop.windows",
+      params: { ...desktopBase, all: rest.includes("--all") },
+    };
+  }
+
+  if (sub === "launch") {
+    let float = false;
+    let enableIme = false;
+    let waitWindow = true;
+    let size: [number, number] | undefined;
+    let cwd: string | undefined;
+    let timeoutMs: number | undefined;
+    let cmd = "";
+    let cmdArgs: string[] = [];
+
+    const sepIdx = rest.indexOf("--");
+    const optTokens = sepIdx >= 0 ? rest.slice(0, sepIdx) : rest;
+    for (let i = 0; i < optTokens.length; i++) {
+      const a = optTokens[i];
+      if (!cmd && a === "--float") float = true;
+      else if (!cmd && a === "--ime") enableIme = true;
+      else if (!cmd && a === "--no-wait") waitWindow = false;
+      else if (!cmd && a === "--size" && optTokens[i + 1]) size = parseSizeWxH(optTokens[++i]);
+      else if (!cmd && a === "--cwd" && optTokens[i + 1]) cwd = resolve(optTokens[++i]);
+      else if (!cmd && a === "--timeout" && optTokens[i + 1]) timeoutMs = Number(optTokens[++i]);
+      else if (!cmd && a.startsWith("-")) {
+        throw new Error(`Unknown win launch option '${a}' (use '--' before command args)`);
+      } else if (!cmd) {
+        cmd = a;
+        cmdArgs = optTokens.slice(i + 1);
+        break;
+      }
+    }
+
+    if (sepIdx >= 0) {
+      const afterSep = rest.slice(sepIdx + 1);
+      if (afterSep.length > 0) {
+        cmd = afterSep[0];
+        cmdArgs = afterSep.slice(1);
+      }
+    }
+
+    if (!cmd) {
+      throw new Error(
+        "Usage: desk win launch [--float] [--size WxH] [--cwd DIR] [--ime] [--no-wait] -- <cmd> [args...]",
+      );
+    }
+
+    return {
+      method: "desktop.launch",
+      params: {
+        ...desktopBase,
+        cmd,
+        args: cmdArgs,
+        float,
+        enableIme,
+        waitWindow,
+        ...(size ? { size } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(timeoutMs ? { timeoutMs } : {}),
+      },
+    };
+  }
+
+  if (sub === "use") {
+    const winId = rest.find((a) => !a.startsWith("-"));
+    if (!winId) throw new Error("Usage: desk win use <wN> [--claim] [--allow-foreign]");
+    return {
+      method: "desktop.use",
+      params: {
+        ...desktopBase,
+        winId,
+        claim: rest.includes("--claim"),
+        allowForeign: rest.includes("--allow-foreign"),
+      },
+    };
+  }
+
+  if (sub === "wait") {
+    const p: Record<string, unknown> = {
+      ...desktopBase,
+      gone: rest.includes("--gone"),
+      all: rest.includes("--all"),
+      allowForeign: rest.includes("--allow-foreign"),
+    };
+    for (let i = 0; i < rest.length; i++) {
+      if ((rest[i] === "--win" || rest[i] === "-w") && rest[i + 1]) p.winId = rest[++i];
+      else if (rest[i] === "--class" && rest[i + 1]) p.appClass = rest[++i];
+      else if (rest[i] === "--title" && rest[i + 1]) p.titleContains = rest[++i];
+      else if (rest[i] === "--ms" && rest[i + 1]) p.timeMs = Number(rest[++i]);
+      else if (rest[i] === "--timeout" && rest[i + 1]) p.timeoutMs = Number(rest[++i]);
+    }
+    return { method: "desktop.wait", params: p };
+  }
+
+  if (sub === "shot" || sub === "screenshot") {
+    const p: Record<string, unknown> = {
+      ...desktopBase,
+      allowForeign: rest.includes("--allow-foreign"),
+    };
+    const positional: string[] = [];
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if ((a === "--win" || a === "-w") && rest[i + 1]) p.winId = rest[++i];
+      else if (a === "--output" && rest[i + 1]) p.output = rest[++i];
+      else if (a === "--region" && rest[i + 1]) p.region = rest[++i];
+      else if (a === "--scale" && rest[i + 1]) p.scale = Number(rest[++i]);
+      else if (a === "--allow-foreign") continue;
+      else if (!a.startsWith("-")) positional.push(a);
+    }
+    if (positional[0]) {
+      p.outPath = resolve(positional[0]);
+    }
+    return { method: "desktop.shot", params: p };
+  }
+
+  if (sub === "key" || sub === "press") {
+    let winId = globalWinId;
+    const allowForeign = rest.includes("--allow-foreign");
+    const positional: string[] = [];
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if ((a === "--win" || a === "-w") && rest[i + 1]) winId = rest[++i];
+      else if (a === "--allow-foreign") continue;
+      else positional.push(a);
+    }
+    if (!positional[0]) throw new Error("Usage: desk win key <chord> [--win wN] [--allow-foreign]");
+    return {
+      method: "desktop.key",
+      params: {
+        ...desktopBase,
+        ...(winId ? { winId } : {}),
+        key: positional[0],
+        allowForeign,
+      },
+    };
+  }
+
+  if (sub === "type") {
+    let winId = globalWinId;
+    let delayMs: number | undefined;
+    let submit = false;
+    let focus = false;
+    let allowForeign = false;
+    const positional: string[] = [];
+    let literalMode = false;
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if (literalMode) {
+        positional.push(a);
+        continue;
+      }
+      if (a === "--") literalMode = true;
+      else if ((a === "--win" || a === "-w") && rest[i + 1]) winId = rest[++i];
+      else if (a === "--delay" && rest[i + 1]) delayMs = Number(rest[++i]);
+      else if (a === "--submit") submit = true;
+      else if (a === "--focus") focus = true;
+      else if (a === "--allow-foreign") allowForeign = true;
+      else positional.push(a);
+    }
+    const text = positional.join(" ");
+    if (!text) {
+      throw new Error("Usage: desk win type <text> [--win wN] [--submit] [--focus] [--allow-foreign]");
+    }
+    return {
+      method: "desktop.type",
+      params: {
+        ...desktopBase,
+        ...(winId ? { winId } : {}),
+        text,
+        ...(delayMs !== undefined ? { delayMs } : {}),
+        submit,
+        focus,
+        allowForeign,
+      },
+    };
+  }
+
+  if (sub === "resize") {
+    let winId = globalWinId;
+    const allowForeign = rest.includes("--allow-foreign");
+    const nums: number[] = [];
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if ((a === "--win" || a === "-w") && rest[i + 1]) winId = rest[++i];
+      else if (a === "--allow-foreign") continue;
+      else if (!a.startsWith("-")) nums.push(Number(a));
+    }
+    if (nums.length < 2 || !Number.isFinite(nums[0]) || !Number.isFinite(nums[1])) {
+      throw new Error("Usage: desk win resize <width> <height> [--win wN] [--allow-foreign]");
+    }
+    return {
+      method: "desktop.configure",
+      params: {
+        ...desktopBase,
+        ...(winId ? { winId } : {}),
+        resize: [nums[0], nums[1]],
+        allowForeign,
+      },
+    };
+  }
+
+  if (sub === "move") {
+    let winId = globalWinId;
+    let x: number | undefined;
+    let y: number | undefined;
+    let workspace: string | undefined;
+    let follow = false;
+    let allowForeign = false;
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if ((a === "--win" || a === "-w") && rest[i + 1]) winId = rest[++i];
+      else if (a === "--x" && rest[i + 1]) x = Number(rest[++i]);
+      else if (a === "--y" && rest[i + 1]) y = Number(rest[++i]);
+      else if (a === "--workspace" && rest[i + 1]) workspace = rest[++i];
+      else if (a === "--follow") follow = true;
+      else if (a === "--allow-foreign") allowForeign = true;
+    }
+    if ((x === undefined || y === undefined) && !workspace) {
+      throw new Error("Usage: desk win move <--x X --y Y | --workspace WS [--follow]> [--win wN] [--allow-foreign]");
+    }
+    return {
+      method: "desktop.configure",
+      params: {
+        ...desktopBase,
+        ...(winId ? { winId } : {}),
+        ...(x !== undefined && y !== undefined ? { move: [x, y] } : {}),
+        ...(workspace ? { workspace, silent: !follow } : {}),
+        allowForeign,
+      },
+    };
+  }
+
+  if (sub === "state" || sub === "configure") {
+    const p: Record<string, unknown> = {
+      ...desktopBase,
+      allowForeign: rest.includes("--allow-foreign"),
+    };
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if ((a === "--win" || a === "-w") && rest[i + 1]) p.winId = rest[++i];
+      else if (a === "--float") {
+        const b = parseOptionalBoolFlag(rest, i);
+        p.float = b.value;
+        if (b.consumedNext) i++;
+      } else if (a === "--fullscreen") {
+        const b = parseOptionalBoolFlag(rest, i);
+        p.fullscreen = b.value;
+        if (b.consumedNext) i++;
+      } else if (a === "--center") p.center = true;
+      else if (a === "--focus") p.focus = true;
+    }
+    return { method: "desktop.configure", params: p };
+  }
+
+  if (sub === "focus") {
+    let winId = globalWinId;
+    const allowForeign = rest.includes("--allow-foreign");
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if ((a === "--win" || a === "-w") && rest[i + 1]) winId = rest[++i];
+      else if (!a.startsWith("-")) winId = a;
+    }
+    return {
+      method: "desktop.focus",
+      params: {
+        ...desktopBase,
+        ...(winId ? { winId } : {}),
+        allowForeign,
+      },
+    };
+  }
+
+  if (sub === "close") {
+    let winId = globalWinId;
+    const force = rest.includes("--force");
+    const allowForeign = rest.includes("--allow-foreign");
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if ((a === "--win" || a === "-w") && rest[i + 1]) winId = rest[++i];
+      else if (!a.startsWith("-")) winId = a;
+    }
+    return {
+      method: "desktop.close",
+      params: {
+        ...desktopBase,
+        ...(winId ? { winId } : {}),
+        force,
+        allowForeign,
+      },
+    };
+  }
+
+  if (sub === "clip" || sub === "clipboard") {
+    return await parseClipArgs(rest, desktopBase);
+  }
+
+  throw new Error(`Unknown win subcommand: ${sub}. Run 'desk --help'.`);
 }
 
 async function main(): Promise<void> {
@@ -418,6 +808,29 @@ async function main(): Promise<void> {
       break;
     }
 
+    case "wins":
+    case "windows": {
+      method = "desktop.windows";
+      params = { ...base, all: args.includes("--all") };
+      break;
+    }
+
+    case "win":
+    case "desktop": {
+      const out = await parseDesktopCommand(args, base, parsed.winId);
+      method = out.method;
+      params = out.params;
+      break;
+    }
+
+    case "clip":
+    case "clipboard": {
+      const out = await parseClipArgs(args, base);
+      method = out.method;
+      params = out.params;
+      break;
+    }
+
     case "spaces": {
       method = "space.list";
       break;
@@ -426,7 +839,11 @@ async function main(): Promise<void> {
     case "space": {
       if (args[0] === "close") {
         method = "space.close";
-        params = { ...base, ...(args[1] ? { space: args[1] } : {}) };
+        const spaceBase = { ...base };
+        if (!parsed.modeExplicit) {
+          delete spaceBase.mode;
+        }
+        params = { ...spaceBase, ...(args[1] ? { space: args[1] } : {}) };
       } else {
         method = "space.list";
       }
@@ -507,7 +924,7 @@ async function main(): Promise<void> {
   } else if (method === "page.read" && r && typeof r.text === "string") {
     console.log(`# [${r.tabId}] ${r.title || "(untitled)"} — ${r.url}`);
     console.log(r.text);
-  } else if (method === "page.screenshot" && r && typeof r.path === "string" && r.path) {
+  } else if ((method === "page.screenshot" || method === "desktop.shot") && r && typeof r.path === "string" && r.path) {
     console.log(r.path);
   } else if (method === "script.run" && r && Array.isArray(r.logs) && r.logs.length === 0) {
     console.log(JSON.stringify(r.result, null, 2));

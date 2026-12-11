@@ -35,6 +35,12 @@ MCP (`src/mcp/http.ts`)  ── Streamable HTTP (http://127.0.0.1:19888/mcp) ─
    - Omarchy uses Hyprland's Lua config (`o.window`, `o.bind`, `hyprctl eval 'hl.exec_cmd(...)'`), not legacy `.conf` `windowrulev2` / `hyprctl dispatch exec "[...]"`. Always validate edits with `hyprctl reload && hyprctl configerrors`.
 6. **Node native TS compatibility**:
    - Keep `erasableSyntaxOnly` + `verbatimModuleSyntax` clean (`import type`, no `enum`, no constructor parameter properties) so `node src/...ts` runs directly without a build step.
+7. **`systemd-run --user --scope` cgroup tracking + `stableId` keying (`src/hyprland/windows.ts`)**:
+   - Launch desktop apps via `hl.exec_cmd("systemd-run --user --scope --unit=agent-desk-app-<spaceHex>-<id> -- node launch-helper.ts <spec.json>", { workspace = "special:agent silent", no_initial_focus = true, tag = "+agent-desk" })` so launched apps survive `agent-desk.service` restarts, double-forked children stay owned via `/proc/<pid>/cgroup`, and `systemctl --user stop <unit>` cleans up without PID-reuse races. Key `wN` on `stableId` (never heap-pointer `address` alone).
+8. **`prlimit --core=0 -- grim -T <stableId>` + retry (`src/hyprland/capture.ts`)**:
+   - `grim 1.5.0` dereferences NULL `capture->output->name` if `ext_image_copy_capture_frame` fails before a freshly mapped window commits its first Wayland buffer. Always check monitor DPMS first, run under `prlimit --core=0`, and retry briefly on window targets.
+9. **Compositor-atomic `hl.timer` key-up + IME isolation + `wl-copy` stdio (`src/hyprland/input.ts`, `clipboard.ts`)**:
+   - Schedule `send_key_state` key-up via `hl.timer` inside the same `hyprctl eval` as key-down (Hyprland #14099) so keys never stick on timeout/crash. Default launched apps to `GTK_IM_MODULE=simple QT_IM_MODULE=none XMODIFIERS=@im=none` so `fcitx5` Pinyin does not hijack background ASCII typing. Spawn `wl-copy` with `stdio: ["pipe", "ignore", "ignore"]` so its forked background paste server never wedges Node pipes.
 
 ## Security & Ownership Invariants
 

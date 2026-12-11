@@ -25,11 +25,27 @@ const SERVER_INFO = {
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const SERVER_INSTRUCTIONS = [
-  "Omarchy Agent Desk: OS-isolated Chrome in Hyprland special:agent (mode='workspace', persistent logins, human-visible on Super+Alt+A) and on-demand headless Chrome (mode='ephemeral', clean localhost debugging).",
+  "Omarchy Agent Desk: OS-isolated Chrome and native Wayland/Hyprland desktop apps in special:agent (human-visible on Super+Alt+A, zero focus theft) plus on-demand headless Chrome (mode='ephemeral').",
   "Every MCP session automatically gets its own isolated Space; pass 'space' to share or switch spaces.",
-  "Workflow: open -> read (for text) or snapshot (for @eN refs) -> click/fill/select/press -> wait. Re-snapshot after DOM/navigation changes. Prefer script_run to batch multi-step interactions in a single call.",
-  "When login/2FA/CAPTCHA is required in workspace mode, call human_notify (pause=true blocks page actions until human_resume or 'desk resume').",
+  "Browser workflow: open -> read (for text) or snapshot (for @eN refs) -> click/fill/select/press -> wait. Prefer script_run (exposes both `page.*` and `desktop.*`) to batch multi-step interactions in one call.",
+  "Desktop workflow: desktop_launch (spawns silently in special:agent) -> desktop_shot (grim -T background window capture) / desktop_key / desktop_type -> desktop_close. User windows ('human') can be inspected with desktop_windows(all=true) and controlled only when allowForeign=true.",
+  "When login/2FA/CAPTCHA is required, call human_notify (pause=true blocks mutating actions until human_resume or 'desk resume').",
 ].join("\n");
+
+const COMMON_DESKTOP_PROPS = {
+  space: {
+    type: "string",
+    description: "Logical Space name isolating windows. Defaults to this MCP session's dedicated Space.",
+  },
+  winId: {
+    type: "string",
+    description: "Optional desktop window ID (e.g. 'w1'). Defaults to the Space's active desktop window.",
+  },
+  allowForeign: {
+    type: "boolean",
+    description: "Allow targeting a user ('human') window or a window owned by another Space.",
+  },
+};
 
 const COMMON_TARGET_PROPS = {
   mode: {
@@ -271,7 +287,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: "screenshot",
-    description: "Capture a PNG screenshot of the tab, save to /tmp/agent-desk/shots, and return path (+ optional inline image).",
+    description: "Capture a PNG screenshot of the tab, save to shots cache dir, and return path (+ optional inline image).",
     inputSchema: {
       type: "object",
       properties: {
@@ -348,8 +364,163 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: "human_resume",
-    description: "Resume page actions after a human_pause or human_notify(pause=true).",
+    description: "Resume page and desktop actions after a human_pause or human_notify(pause=true).",
     inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "desktop_windows",
+    description: "List Wayland/Hyprland desktop windows owned by this Space (or all desktop windows with all=true).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        all: { type: "boolean", description: "Include user ('human') windows and other Spaces' windows." },
+        space: COMMON_DESKTOP_PROPS.space,
+      },
+    },
+  },
+  {
+    name: "desktop_launch",
+    description: "Launch a native desktop app silently inside Hyprland special:agent (zero focus theft, tracked in its own systemd scope owned by this Space).",
+    inputSchema: {
+      type: "object",
+      required: ["cmd"],
+      properties: {
+        cmd: { type: "string", description: "Executable name or path." },
+        args: { type: "array", items: { type: "string" }, description: "Command arguments." },
+        cwd: { type: "string", description: "Working directory." },
+        env: { type: "object", additionalProperties: { type: "string" }, description: "Extra environment variables." },
+        enableIme: { type: "boolean", description: "Keep desktop IME (fcitx5) enabled instead of simple ASCII input." },
+        float: { type: "boolean", description: "Start as floating window." },
+        size: {
+          type: "array",
+          items: { type: "number" },
+          minItems: 2,
+          maxItems: 2,
+          description: "Initial [width, height] in pixels.",
+        },
+        waitWindow: { type: "boolean", description: "Wait for a window to map (default true)." },
+        timeoutMs: { type: "number", description: "Window wait timeout in ms (default 15000)." },
+        space: COMMON_DESKTOP_PROPS.space,
+      },
+    },
+  },
+  {
+    name: "desktop_use",
+    description: "Set the Space's active desktop window (optionally claiming a 'human' window).",
+    inputSchema: {
+      type: "object",
+      required: ["winId"],
+      properties: {
+        winId: { type: "string", description: "Window ID like 'w1'." },
+        claim: { type: "boolean", description: "Claim a user window into this Space (reverts to 'human' on Space close without killing it)." },
+        allowForeign: COMMON_DESKTOP_PROPS.allowForeign,
+        space: COMMON_DESKTOP_PROPS.space,
+      },
+    },
+  },
+  {
+    name: "desktop_wait",
+    description: "Wait for a desktop window matching winId / appClass / titleContains to appear or close (gone=true).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        winId: COMMON_DESKTOP_PROPS.winId,
+        appClass: { type: "string", description: "Exact window class / app-id (case-insensitive)." },
+        titleContains: { type: "string", description: "Case-insensitive window title substring." },
+        gone: { type: "boolean", description: "Wait until matching window(s) close." },
+        all: { type: "boolean", description: "Search across user ('human') windows too." },
+        allowForeign: COMMON_DESKTOP_PROPS.allowForeign,
+        timeMs: { type: "number" },
+        timeoutMs: { type: "number" },
+        space: COMMON_DESKTOP_PROPS.space,
+      },
+    },
+  },
+  {
+    name: "desktop_shot",
+    description: "Capture a PNG screenshot of a desktop window in the background via grim -T (zero focus theft), or an output / region.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        winId: COMMON_DESKTOP_PROPS.winId,
+        output: { type: "string", description: "Monitor name (e.g. 'eDP-1') or 'focused' instead of a single window." },
+        region: { type: "string", description: "Screen region 'X,Y WxH' instead of a single window." },
+        scale: { type: "number", description: "Optional grim output scale factor (e.g. 0.5 for HiDPI)." },
+        outPath: { type: "string", description: "Optional absolute output PNG path." },
+        inlineImage: { type: "boolean", description: "Include base64 PNG image content block (default true)." },
+        allowForeign: COMMON_DESKTOP_PROPS.allowForeign,
+        space: COMMON_DESKTOP_PROPS.space,
+      },
+    },
+  },
+  {
+    name: "desktop_key",
+    description: "Send a keyboard key or chord (e.g. 'Return', 'Escape', 'Control+s', 'Alt+F4') directly to a desktop window without stealing focus.",
+    inputSchema: {
+      type: "object",
+      required: ["key"],
+      properties: {
+        key: { type: "string" },
+        ...COMMON_DESKTOP_PROPS,
+      },
+    },
+  },
+  {
+    name: "desktop_type",
+    description: "Type text into a desktop window. Printable US-ASCII is sent in the background without stealing focus; Unicode/CJK requires focus=true.",
+    inputSchema: {
+      type: "object",
+      required: ["text"],
+      properties: {
+        text: { type: "string" },
+        delayMs: { type: "number", description: "Per-key delay in ms for background ASCII typing (default 16)." },
+        submit: { type: "boolean", description: "Press Return after typing." },
+        focus: { type: "boolean", description: "Temporarily focus the window and type via wtype (required for non-ASCII / Chinese)." },
+        ...COMMON_DESKTOP_PROPS,
+      },
+    },
+  },
+  {
+    name: "desktop_configure",
+    description: "Resize, move, float, fullscreen, center, change workspace, or focus a desktop window.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        resize: { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 },
+        move: { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 },
+        workspace: { type: "string", description: "Target workspace (e.g. 'special:agent' or '2')." },
+        silent: { type: "boolean", description: "Do not switch active workspace when moving (default true)." },
+        float: { type: "boolean" },
+        fullscreen: { type: "boolean" },
+        center: { type: "boolean" },
+        focus: { type: "boolean", description: "Give Wayland keyboard focus to this window." },
+        ...COMMON_DESKTOP_PROPS,
+      },
+    },
+  },
+  {
+    name: "desktop_close",
+    description: "Close a desktop window gracefully (or kill with force=true).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        force: { type: "boolean", description: "Force-stop/SIGKILL if graceful close does not exit." },
+        ...COMMON_DESKTOP_PROPS,
+      },
+    },
+  },
+  {
+    name: "desktop_clipboard",
+    description: "Read, write, or clear the Wayland clipboard via wl-paste / wl-copy.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["get", "set", "clear"], description: "Defaults to 'set' when text is provided, otherwise 'get'." },
+        text: { type: "string", description: "Text to copy when action='set'." },
+        sensitive: { type: "boolean", description: "Pass --sensitive to wl-copy so Omarchy clipboard history skips recording it." },
+        primary: { type: "boolean", description: "Use primary selection instead of clipboard." },
+      },
+    },
   },
 ];
 
@@ -379,6 +550,16 @@ const TOOL_TO_RPC: Record<string, string> = {
   human_notify: "human.notify",
   human_pause: "human.pause",
   human_resume: "human.resume",
+  desktop_windows: "desktop.windows",
+  desktop_launch: "desktop.launch",
+  desktop_use: "desktop.use",
+  desktop_wait: "desktop.wait",
+  desktop_shot: "desktop.shot",
+  desktop_key: "desktop.key",
+  desktop_type: "desktop.type",
+  desktop_configure: "desktop.configure",
+  desktop_close: "desktop.close",
+  desktop_clipboard: "desktop.clipboard",
 };
 
 function sendJson(
@@ -604,14 +785,15 @@ export class McpHttpHandler {
           ...(session && rawArgs.space === undefined ? { space: session.defaultSpace } : {}),
           ...rawArgs,
         };
-        const inlineImage = toolName === "screenshot" && rawArgs.inlineImage !== false;
+        const isShotTool = toolName === "screenshot" || toolName === "desktop_shot";
+        const inlineImage = isShotTool && rawArgs.inlineImage !== false;
         if (inlineImage) {
           effectiveArgs.includeBase64 = true;
         }
 
         const result = await this.core.invoke(rpcMethod, effectiveArgs);
 
-        if (toolName === "screenshot" && result && typeof result === "object") {
+        if (isShotTool && result && typeof result === "object") {
           const shot = result as { path: string; base64?: string; [k: string]: unknown };
           const { base64, ...rest } = shot;
           const content: Array<Record<string, unknown>> = [

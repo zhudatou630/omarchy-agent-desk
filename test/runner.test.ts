@@ -1,7 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { runDeskScript, type ScriptDeskApi } from "../src/browser/runner.ts";
-import { SCRIPT_API_METHODS } from "../src/browser/script-api.ts";
+import {
+  runDeskScript,
+  type ScriptDeskApi,
+  type ScriptDesktopApi,
+} from "../src/browser/runner.ts";
+import {
+  DESKTOP_SCRIPT_API_METHODS,
+  SCRIPT_API_METHODS,
+} from "../src/browser/script-api.ts";
 import { DeskError } from "../src/shared/errors.ts";
 import { sleep } from "../src/shared/util.ts";
 
@@ -117,5 +124,53 @@ describe("runDeskScript", () => {
     assert.match(errs[1].msg, /Did you mean 'maxChars'\?/);
     assert.equal(errs[2].code, "INVALID_PARAMS");
     assert.match(errs[2].msg, /Did you mean 'onlyErrors'\?/);
+  });
+
+  it("isolates desktop.* from page.* in the same script and validates desktop option keys", async () => {
+    const pageCalls: string[] = [];
+    const desktopCalls: Array<{ name: string; args: unknown[] }> = [];
+    const desktopApi: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+    for (const name of DESKTOP_SCRIPT_API_METHODS) {
+      desktopApi[name] = async (...args: unknown[]) => {
+        desktopCalls.push({ name, args });
+        if (name === "type" && args[0] === "你好") {
+          return {
+            outcome: "refused",
+            winId: "w1",
+            title: "App",
+            method: "wtype",
+            code: "UNICODE_REQUIRES_FOCUS",
+            detail: "Pass focus=true",
+          };
+        }
+        return { outcome: "delivered", method: `desktop.${name}`, args };
+      };
+    }
+
+    const out = await runDeskScript(
+      `await page.type("web-text");
+       await desktop.launch("foot", { float: true, size: [800, 600] });
+       await desktop.type("ascii-text", { submit: true });
+       const errs = [];
+       try { await desktop.type("你好"); } catch (e) { errs.push(e.code); }
+       try { await desktop.wait({ class: "foot" }); } catch (e) { errs.push(e.message); }
+       await desktop.close({ force: true });
+       return errs;`,
+      fakeApi(pageCalls),
+      meta,
+      desktopApi as unknown as ScriptDesktopApi,
+    );
+
+    assert.deepEqual(pageCalls, ["type"]);
+    assert.equal(desktopCalls[0].name, "launch");
+    assert.deepEqual(desktopCalls[0].args, ["foot", [], { float: true, size: [800, 600] }]);
+    assert.equal(desktopCalls[1].name, "type");
+    assert.deepEqual(desktopCalls[1].args, ["ascii-text", { submit: true }]);
+    assert.equal(desktopCalls[3].name, "close");
+    assert.deepEqual(desktopCalls[3].args, [undefined, { force: true }]);
+
+    const errs = out.result as string[];
+    assert.equal(errs[0], "UNICODE_REQUIRES_FOCUS");
+    assert.match(errs[1], /Unknown option 'class' for desktop\.wait\(\)\. Did you mean 'appClass'\?/);
   });
 });

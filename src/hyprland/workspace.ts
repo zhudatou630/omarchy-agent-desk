@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { luaQuote } from "./exec.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -24,10 +25,6 @@ interface HyprClient {
 
 interface HyprMonitor {
   specialWorkspace?: { id: number; name: string };
-}
-
-function luaQuote(value: string): string {
-  return JSON.stringify(value);
 }
 
 export async function isHyprlandAvailable(): Promise<boolean> {

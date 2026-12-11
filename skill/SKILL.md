@@ -1,20 +1,21 @@
 ---
 name: agent-desk
-description: Control the Omarchy Agent Desk browser daemon (`desk` CLI) for web tasks requiring JavaScript, real logged-in sessions, interactive clicks/forms, screenshots, or localhost frontend testing. Runs a real Chrome silently inside Hyprland's `special:agent` workspace (never steals user focus; user toggles it anytime with Super+Alt+A) plus an on-demand headless ephemeral mode.
+description: Control the Omarchy Agent Desk browser and Wayland/Hyprland desktop daemon (`desk` CLI) for web tasks (JavaScript, logged-in sessions, interactive clicks/forms, screenshots, localhost frontend testing) and native desktop apps (silent background launch in `special:agent`, `grim -T` per-window screenshots, targeted keyboard/text input, clipboard). Never steals user focus; user toggles `special:agent` anytime with Super+Alt+A.
 ---
 
 # Agent Desk (`desk`)
 
-Use `desk` whenever a web task needs real browser rendering, logged-in sessions, clicking/typing, screenshots, or local frontend debugging. For simple static public pages, prefer plain HTTP fetch tools.
+Use `desk` whenever a task needs real browser rendering, logged-in sessions, clicking/typing, screenshots, local frontend debugging, or launching/testing/controlling native Wayland desktop apps. For simple static public pages, prefer plain HTTP fetch tools.
 
-`desk` talks to a single persistent local daemon (`deskd`) with per-Space tab isolation:
-- **Workspace mode (default)**: Real headed Chrome silently pinned in Hyprland `special:agent` with persistent logins. Never steals focus; user toggles it anytime with `Super + Alt + A`.
+`desk` talks to a single persistent local daemon (`deskd`) with per-Space isolation for both browser tabs (`tN`) and desktop windows (`wN`):
+- **Workspace mode (default)**: Real headed Chrome + native Wayland apps silently pinned in Hyprland `special:agent`. Never steals focus; user toggles it anytime with `Super + Alt + A`.
 - **Ephemeral mode (`--ephemeral`)**: Clean headless Chrome for `localhost` testing, mobile viewport, and console/network debugging. Auto-reaped when idle.
-- **Spaces (`-s <name>`)**: Isolate your tabs per task (e.g. `-s github-pr`). User-opened tabs are tagged `human` (reserved Space name; inspect via `desk tabs --all` and target read-only with `-t <tabId>` or open your own tab in a dedicated Space).
+- **Spaces (`-s <name>`)**: Isolate your tabs and launched desktop apps per task (e.g. `-s github-pr`). User-opened tabs/windows are tagged `human` (reserved Space name; Agent Chrome window is tagged `browser`).
 
 ## Quick CLI Commands
 
 ```bash
+# Browser
 desk status                                    # daemon, browser, Hyprland, and Spaces status
 desk tabs --all                                # list all open tabs (auto-attaches to running Chrome)
 desk -s mytask open <url> [--new]              # open/navigate in Space (auto-creates tab)
@@ -22,7 +23,18 @@ desk -s mytask read [--max N]                  # visible text (includes active A
 desk -s mytask snap [-i] [--max N]             # AXTree snapshot with stable @eN refs + states
 desk -s mytask shot [out.png] [--full]         # save PNG and print path (inspect with read_file)
 desk -s mytask --ephemeral console --errors    # console errors, uncaught exceptions, HTTP >= 400
-desk -s mytask space close                     # close all tabs owned by your Space
+
+# Native Wayland / Hyprland Desktop (Phase 2a)
+desk wins --all                                # list desktop windows (omit --all for Space's windows)
+desk -s mytask win launch --float --size 1280x800 -- ./build/myapp --arg
+desk -s mytask win shot [out.png]              # grim -T background window PNG (zero focus theft!)
+desk -s mytask win key Control+n               # send key/chord to window without stealing focus
+desk -s mytask win type "hello" --submit       # background ASCII typing (--focus for Unicode/CJK)
+desk -s mytask win close                       # close Space's active desktop window
+desk clip get | desk clip set "text" [--sensitive] | desk clip clear
+
+# Cleanup
+desk -s mytask space close                     # close Space's tabs + launched desktop apps
 ```
 
 Single-step actions (`click`, `fill`, `select`, `hover`, `press`, `type`, `scroll`, `eval`, `wait`, `viewport`, `tab new|use|close`) also exist (`desk --help`), but **prefer `desk run` for any multi-step task**.
@@ -54,6 +66,17 @@ EOF
 - `page.screenshot({ outPath?, fullPage?, tabId? })` → `{ path, ... }`
 - `page.console({ onlyErrors?, limit?, clear?, tabId? })` | `page.viewport(w, h, { deviceScaleFactor?, mobile?, tabId? })`
 - `page.tabs({ all? })` | `page.newTab(url?)` | `page.useTab(tabId)` | `page.closeTab(tabId?)` | `page.notifyHuman(message)` | `sleep(ms)`
+
+### `desktop.*` API Contract (Wayland / Hyprland apps in the same `desk run` script)
+
+- `desktop.launch(cmd, args?, { cwd?, env?, enableIme?, float?, size?, waitWindow?, timeoutMs? })` → `{ unit, window }`
+- `desktop.windows({ all? })` | `desktop.use(winId, { claim?, allowForeign? })` | `desktop.close(winId?, { force?, allowForeign? })`
+- `desktop.wait({ winId?, appClass?, titleContains?, gone?, all?, allowForeign?, timeMs?, timeoutMs? })`
+- `desktop.shot({ winId?, output?, region?, scale?, outPath?, allowForeign? })` → `{ path, target, winId?, title? }`
+- `desktop.key(key, { winId?, allowForeign? })` — targeted `send_key_state` (never steals focus)
+- `desktop.type(text, { winId?, delayMs?, submit?, focus?, allowForeign? })` — background ASCII; pass `focus: true` for Unicode/CJK (`wtype`)
+- `desktop.configure({ winId?, resize?, move?, workspace?, silent?, float?, fullscreen?, center?, focus?, allowForeign? })` | `desktop.focus({ winId?, allowForeign? })`
+- `desktop.clipboard({ action?, text?, sensitive?, primary? })` —mutating user (`human`) windows requires `allowForeign: true` (`--allow-foreign`)
 
 **Error & Ref semantics in `desk run`**:
 - Refused actions (`STALE_REF`, `COVERED`, `DISABLED`, `VALUE_MISMATCH`, `WAIT_TIMEOUT`, `EVAL_EXCEPTION`, `SCREENSHOT_TIMEOUT`) **throw an `Error` with `err.code`** — catch with `try/catch` when expected.

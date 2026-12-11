@@ -88,3 +88,46 @@ export interface TelemetryEntry {
   status?: number;
   ts: number;
 }
+
+export type WindowOrigin = "launched" | "claimed" | "unowned" | "browser";
+
+export interface WindowInfo {
+  winId: string;
+  stableId: string;
+  address: string;
+  pid: number;
+  space: string;
+  origin: WindowOrigin;
+  unit?: string;
+  class: string;
+  initialClass: string;
+  title: string;
+  workspace: string;
+  floating: boolean;
+  fullscreen: number;
+  xwayland: boolean;
+  visible: boolean;
+  focused: boolean;
+  at: [number, number];
+  size: [number, number];
+  tags: string[];
+  activeInSpace: boolean;
+}
+
+export interface DesktopShotResult {
+  outcome: ActionOutcome;
+  path: string;
+  target: "window" | "output" | "region";
+  winId?: string;
+  title?: string;
+  base64?: string;
+}
+
+export interface ClipboardResult {
+  outcome: ActionOutcome;
+  action: "get" | "set" | "clear";
+  text?: string;
+  empty?: boolean;
+  sensitive?: boolean;
+  primary?: boolean;
+}

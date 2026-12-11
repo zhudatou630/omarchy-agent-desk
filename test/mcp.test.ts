@@ -158,6 +158,12 @@ describe("Streamable HTTP MCP server", () => {
       assert.ok(toolNames.includes("open"));
       assert.ok(toolNames.includes("snapshot"));
       assert.ok(toolNames.includes("script_run"));
+      assert.ok(toolNames.includes("desktop_windows"));
+      assert.ok(toolNames.includes("desktop_launch"));
+      assert.ok(toolNames.includes("desktop_shot"));
+      assert.ok(toolNames.includes("desktop_key"));
+      assert.ok(toolNames.includes("desktop_type"));
+      assert.ok(toolNames.includes("desktop_clipboard"));
 
       // 5. tools/call status
       const callRes = await fetch(baseUrl, {

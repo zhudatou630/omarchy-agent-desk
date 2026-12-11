@@ -11,5 +11,14 @@ o.window("^omarchy-agent-chrome$", {
   tile = true,
 })
 
+-- Native desktop apps launched by Agent Desk carry +agent-desk so grim -T can
+-- capture their frames while hidden and window activation never steals focus.
+o.window({ tag = "agent-desk" }, {
+  workspace = "special:agent silent",
+  no_initial_focus = true,
+  suppress_event = "activate activatefocus maximize",
+  render_unfocused = true,
+})
+
 -- Toggle the Agent Desk overlay anytime to inspect, solve 2FA/CAPTCHA, or take over.
 o.bind("SUPER + ALT + A", "Toggle Agent Desk", hl.dsp.workspace.toggle_special("agent"))

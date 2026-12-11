@@ -24,16 +24,36 @@ import {
   typeText,
   waitForCondition,
 } from "../browser/actions.ts";
-import { runDeskScript, type ScriptDeskApi } from "../browser/runner.ts";
+import {
+  runDeskScript,
+  type ScriptDeskApi,
+  type ScriptDesktopApi,
+} from "../browser/runner.ts";
 import {
   getAgentWindowState,
   notifyHuman,
   toggleSpecialWorkspace,
 } from "../hyprland/workspace.ts";
+import {
+  BROWSER_WINDOW_SPACE,
+  DesktopWindowManager,
+} from "../hyprland/windows.ts";
+import { captureDesktopShot } from "../hyprland/capture.ts";
+import {
+  isPrintableUsAscii,
+  pressWindowKey,
+  typeWindowText,
+} from "../hyprland/input.ts";
+import {
+  clearClipboard,
+  getClipboard,
+  setClipboard,
+} from "../hyprland/clipboard.ts";
 
 export { DeskError };
 
 const SPACE_REAP_INTERVAL_MS = 10 * 60_000;
+const SEAT_QUEUE_KEY = "wayland:seat";
 
 async function waitForTargetsGone(cdp: CdpClient, targetIds: string[], timeoutMs = 3000): Promise<void> {
   const ids = new Set(targetIds);
@@ -45,11 +65,46 @@ async function waitForTargetsGone(cdp: CdpClient, targetIds: string[], timeoutMs
   }
 }
 
+function parseNumberPair(raw: unknown, label: string): [number, number] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw) || raw.length !== 2) {
+    throw new DeskError("INVALID_PARAMS", `'${label}' must be a [number, number] tuple`);
+  }
+  const a = Number(raw[0]);
+  const b = Number(raw[1]);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) {
+    throw new DeskError("INVALID_PARAMS", `'${label}' values must be finite numbers`);
+  }
+  return [a, b];
+}
+
+function parseStringArray(raw: unknown, label: string): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new DeskError("INVALID_PARAMS", `'${label}' must be an array of strings`);
+  }
+  return raw.map((item) => String(item));
+}
+
+function parseEnvRecord(raw: unknown): Record<string, string> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new DeskError("INVALID_PARAMS", "'env' must be an object mapping variable names to strings");
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (v !== undefined && v !== null) out[k] = String(v);
+  }
+  return out;
+}
+
 export class DeskCore {
   readonly config: DeskConfig;
   readonly telemetry: TelemetryStore;
   readonly lifecycle: BrowserLifecycle;
   readonly spaces: SpaceManager;
+  readonly desktop: DesktopWindowManager;
+  // Lock hierarchy (never acquire out of order): `${mode}:${space}` -> `desktop:${space}` -> `wayland:seat`.
   readonly queue: SpaceQueue;
   // Serializes "pick/claim/create a tab for a Space" per mode so two Spaces can never end up owning
   // the same target (claim of an unowned blank tab racing with another Space's createTarget).
@@ -63,6 +118,7 @@ export class DeskCore {
     this.telemetry = new TelemetryStore();
     this.lifecycle = new BrowserLifecycle(config, this.telemetry);
     this.spaces = new SpaceManager();
+    this.desktop = new DesktopWindowManager(config);
     this.queue = new SpaceQueue();
 
     this.lifecycle.onClientReady((mode, cdp) => {
@@ -84,10 +140,10 @@ export class DeskCore {
 
   private parseSpace(raw: unknown): string {
     const space = normalizeSpaceName(raw);
-    if (space === UNOWNED_SPACE) {
+    if (space === UNOWNED_SPACE || space === BROWSER_WINDOW_SPACE) {
       throw new DeskError(
         "INVALID_PARAMS",
-        `'${UNOWNED_SPACE}' is reserved for tabs the agent does not own; pass tabId (or tab.use --claim) instead`,
+        `'${space}' is a reserved Space name; pass tabId/winId (or use --claim) instead`,
       );
     }
     return space;
@@ -180,14 +236,52 @@ export class DeskCore {
     });
   }
 
-  /** Close a Space's tabs in every mode where it exists (used when an MCP session ends). */
+  private async closeBrowserSpace(
+    mode: BrowserMode,
+    space: string,
+    signal?: AbortSignal,
+  ): Promise<number> {
+    return await this.queue.run(
+      `${mode}:${space}`,
+      async () => {
+        const cdp = this.lifecycle.getClientIfConnected(mode);
+        const tabs = this.spaces.getSpaceTabs(mode, space);
+        let closed = 0;
+        if (cdp && tabs.length > 0) {
+          await this.closeTargetsKeepingWorkspaceAlive(
+            mode,
+            cdp,
+            tabs.map((t) => t.targetId),
+            true,
+          );
+          closed = tabs.length;
+        }
+        this.spaces.deleteSpaceRecord(mode, space);
+        return closed;
+      },
+      { respectPause: true, signal },
+    );
+  }
+
+  private async closeDesktopSpace(space: string, signal?: AbortSignal): Promise<number> {
+    return await this.queue.run(
+      `desktop:${space}`,
+      async () => await this.desktop.closeSpaceWindows(space),
+      { respectPause: true, signal },
+    );
+  }
+
+  /** Close a Space's browser tabs and launched desktop windows (used when an MCP session ends). */
   async releaseSpace(rawSpace: string): Promise<void> {
     const space = normalizeSpaceName(rawSpace);
-    if (space === UNOWNED_SPACE) return;
+    if (space === UNOWNED_SPACE || space === BROWSER_WINDOW_SPACE) return;
     for (const mode of ["workspace", "ephemeral"] as const) {
       if (this.spaces.hasSpace(mode, space)) {
-        await this.invoke("space.close", { mode, space }).catch(() => {});
+        await this.closeBrowserSpace(mode, space).catch(() => {});
       }
+    }
+    if (this.desktop.hasSpace(space)) {
+      await this.closeDesktopSpace(space).catch(() => {});
     }
   }
 
@@ -195,8 +289,12 @@ export class DeskCore {
     if (this.reaping || this.queue.isPaused) return;
     this.reaping = true;
     try {
+      await this.desktop.syncWindows().catch(() => {});
       for (const { mode, name } of this.spaces.getIdleSpaces(this.config.spaceIdleMs)) {
-        await this.invoke("space.close", { mode, space: name }).catch(() => {});
+        await this.closeBrowserSpace(mode, name).catch(() => {});
+      }
+      for (const name of this.desktop.getIdleSpaces(this.config.spaceIdleMs)) {
+        await this.closeDesktopSpace(name).catch(() => {});
       }
     } finally {
       this.reaping = false;
@@ -229,8 +327,13 @@ export class DeskCore {
     const mode = this.parseMode(params.mode);
     const space = this.parseSpace(params.space);
     const queueKey = `${mode}:${space}`;
+    const desktopQueueKey = `desktop:${space}`;
     const run = <T>(fn: () => Promise<T>, opts: { respectPause?: boolean } = {}) =>
       this.queue.run(queueKey, fn, { ...opts, signal: ctx.signal });
+    const runDesktop = <T>(fn: () => Promise<T>, opts: { respectPause?: boolean } = {}) =>
+      this.queue.run(desktopQueueKey, fn, { ...opts, signal: ctx.signal });
+    const runSeat = <T>(fn: () => Promise<T>, opts: { respectPause?: boolean } = {}) =>
+      this.queue.run(SEAT_QUEUE_KEY, fn, { ...opts, signal: ctx.signal });
 
     switch (method) {
       case "status": {
@@ -238,6 +341,7 @@ export class DeskCore {
           const cdp = await this.lifecycle.connectIfRunning(m).catch(() => null);
           if (cdp) this.spaces.syncTargets(m, await cdp.getPageTargets().catch(() => []));
         }
+        await this.desktop.syncWindows().catch(() => {});
         const hypr = await getAgentWindowState(
           this.config.chromeClass,
           this.config.hyprWorkspace,
@@ -252,6 +356,7 @@ export class DeskCore {
           browsers: this.lifecycle.getStatus(),
           hyprland: hypr,
           spaces: this.spaces.listSpaces(),
+          desktopSpaces: this.desktop.listSpaces(),
         };
       }
 
@@ -287,21 +392,22 @@ export class DeskCore {
           const cdp = await this.lifecycle.connectIfRunning(m).catch(() => null);
           if (cdp) this.spaces.syncTargets(m, await cdp.getPageTargets().catch(() => []));
         }
-        return { spaces: this.spaces.listSpaces() };
+        await this.desktop.syncWindows().catch(() => {});
+        return {
+          spaces: this.spaces.listSpaces(),
+          desktopSpaces: this.desktop.listSpaces(),
+        };
       }
 
       case "space.close": {
-        return await run(async () => {
-          const cdp = this.lifecycle.getClientIfConnected(mode);
-          const tabs = this.spaces.getSpaceTabs(mode, space);
-          let closed = 0;
-          if (cdp && tabs.length > 0) {
-            await this.closeTargetsKeepingWorkspaceAlive(mode, cdp, tabs.map((t) => t.targetId), true);
-            closed = tabs.length;
-          }
-          this.spaces.deleteSpaceRecord(mode, space);
-          return { space, mode, closedTabs: closed };
-        }, { respectPause: true });
+        const closedTabs = await this.closeBrowserSpace(mode, space, ctx.signal);
+        // Closing --ephemeral only closes ephemeral browser tabs; default workspace mode also closes
+        // launched desktop windows for the Space (claimed user windows revert to 'human').
+        let closedWindows = 0;
+        if (params.mode !== "ephemeral") {
+          closedWindows = await this.closeDesktopSpace(space, ctx.signal);
+        }
+        return { space, mode, closedTabs, closedWindows };
       }
 
       case "tab.list": {
@@ -660,6 +766,272 @@ export class DeskCore {
         );
       }
 
+      // ── Phase 2a: Wayland / Hyprland Desktop Control ─────────────────────────
+
+      case "desktop.windows": {
+        this.desktop.touch(space);
+        const windows = await this.desktop.listWindows(space, params.all === true);
+        return { space, windows };
+      }
+
+      case "desktop.launch": {
+        const cmd = String(params.cmd || "").trim();
+        if (!cmd) throw new DeskError("INVALID_PARAMS", "Missing 'cmd'");
+        const args = parseStringArray(params.args, "args");
+        const env = parseEnvRecord(params.env);
+        const size = parseNumberPair(params.size, "size");
+        return await runDesktop(
+          async () =>
+            await this.desktop.launchApp(space, {
+              cmd,
+              args,
+              cwd: typeof params.cwd === "string" && params.cwd ? params.cwd : undefined,
+              env,
+              enableIme: params.enableIme === true,
+              float: params.float === true,
+              size,
+              waitWindow: params.waitWindow !== false,
+              timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
+              signal: ctx.signal,
+            }),
+          { respectPause: true },
+        );
+      }
+
+      case "desktop.use": {
+        const winId = String(params.winId || "");
+        if (!winId) throw new DeskError("INVALID_PARAMS", "Missing 'winId'");
+        const claim = params.claim === true;
+        return await runDesktop(
+          async () => {
+            const window = await this.desktop.useWindow(space, winId, {
+              claim,
+              allowForeign: params.allowForeign === true,
+            });
+            return { outcome: "delivered", window };
+          },
+          { respectPause: claim },
+        );
+      }
+
+      case "desktop.wait": {
+        // Observational wait runs outside desktop:${space} queue so it never blocks a concurrent
+        // desktop.launch or desktop.close in the same Space (syncWindows is internally serialized).
+        this.desktop.touch(space);
+        return await this.desktop.waitForWindow(space, {
+          winId: typeof params.winId === "string" && params.winId ? params.winId : undefined,
+          appClass:
+            typeof params.appClass === "string"
+              ? params.appClass
+              : typeof params.class === "string"
+                ? params.class
+                : undefined,
+          titleContains:
+            typeof params.titleContains === "string"
+              ? params.titleContains
+              : typeof params.title === "string"
+                ? params.title
+                : undefined,
+          gone: params.gone === true,
+          all: params.all === true,
+          allowForeign: params.allowForeign === true,
+          timeMs: typeof params.timeMs === "number" ? params.timeMs : undefined,
+          timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
+          signal: ctx.signal,
+        });
+      }
+
+      case "desktop.shot": {
+        const outPath = typeof params.outPath === "string" && params.outPath ? params.outPath : undefined;
+        if (outPath && !isAbsolute(outPath)) {
+          throw new DeskError("INVALID_PARAMS", `'outPath' must be an absolute path (got '${outPath}')`);
+        }
+        const output = typeof params.output === "string" && params.output ? params.output : undefined;
+        const region = typeof params.region === "string" && params.region ? params.region : undefined;
+        const winId = typeof params.winId === "string" && params.winId ? params.winId : undefined;
+        const scale = typeof params.scale === "number" ? params.scale : undefined;
+
+        if ((winId ? 1 : 0) + (output ? 1 : 0) + (region ? 1 : 0) > 1) {
+          throw new DeskError(
+            "INVALID_PARAMS",
+            "Specify at most one capture target: 'winId', 'output', or 'region'",
+          );
+        }
+
+        return await runDesktop(
+          async () => {
+            if (output || region) {
+              // Full-output and screen-region captures show the user's foreground desktop, so honor pause.
+              await this.queue.waitIfPaused(true, undefined, ctx.signal);
+              return await captureDesktopShot(
+                this.config.shotsDir,
+                {
+                  output,
+                  region,
+                  scale,
+                  outPath,
+                  includeBase64: params.includeBase64 === true,
+                },
+                this.desktop.getExec(),
+              );
+            }
+
+            const win = await this.desktop.resolveTargetWindow(space, {
+              winId,
+              forMutation: false,
+              allowForeign: params.allowForeign === true,
+            });
+            if (win.space !== space) {
+              await this.queue.waitIfPaused(true, undefined, ctx.signal);
+            }
+            return await captureDesktopShot(
+              this.config.shotsDir,
+              {
+                win,
+                scale,
+                outPath,
+                includeBase64: params.includeBase64 === true,
+              },
+              this.desktop.getExec(),
+            );
+          },
+          { respectPause: Boolean(output || region) },
+        );
+      }
+
+      case "desktop.key": {
+        const key = String(params.key || "").trim();
+        if (!key) throw new DeskError("INVALID_PARAMS", "Missing 'key'");
+        return await runDesktop(
+          async () => {
+            const win = await this.desktop.resolveTargetWindow(space, {
+              winId: typeof params.winId === "string" && params.winId ? params.winId : undefined,
+              forMutation: true,
+              allowForeign: params.allowForeign === true,
+            });
+            return await pressWindowKey(win, key, this.desktop.getExec());
+          },
+          { respectPause: true },
+        );
+      }
+
+      case "desktop.type": {
+        if (params.text === undefined || params.text === null) {
+          throw new DeskError("INVALID_PARAMS", "Missing 'text'");
+        }
+        const text = String(params.text);
+        const focus = params.focus === true;
+        return await runDesktop(
+          async () => {
+            const win = await this.desktop.resolveTargetWindow(space, {
+              winId: typeof params.winId === "string" && params.winId ? params.winId : undefined,
+              forMutation: true,
+              allowForeign: params.allowForeign === true,
+            });
+            const opts = {
+              delayMs: typeof params.delayMs === "number" ? params.delayMs : undefined,
+              submit: params.submit === true,
+              focus,
+              hyprWorkspace: this.config.hyprWorkspace,
+              signal: ctx.signal,
+            };
+            const touchesSeat = focus || !isPrintableUsAscii(text);
+            if (touchesSeat) {
+              return await runSeat(
+                async () => await typeWindowText(win, text, opts, this.desktop.getExec()),
+                { respectPause: true },
+              );
+            }
+            return await typeWindowText(win, text, opts, this.desktop.getExec());
+          },
+          { respectPause: true },
+        );
+      }
+
+      case "desktop.focus":
+      case "desktop.configure": {
+        const isFocusAlias = method === "desktop.focus";
+        const resize = parseNumberPair(params.resize, "resize");
+        const move = parseNumberPair(params.move, "move");
+        const workspace =
+          typeof params.workspace === "string" && params.workspace ? params.workspace : undefined;
+        const focus = isFocusAlias ? true : params.focus === true;
+        const silent = params.silent !== false;
+        const touchesSeat = focus || Boolean(workspace && !silent);
+
+        return await runDesktop(
+          async () => {
+            const execConfigure = async () =>
+              await this.desktop.configureWindow(space, {
+                winId: typeof params.winId === "string" && params.winId ? params.winId : undefined,
+                resize,
+                move,
+                workspace,
+                silent,
+                float: typeof params.float === "boolean" ? params.float : undefined,
+                fullscreen: typeof params.fullscreen === "boolean" ? params.fullscreen : undefined,
+                center: params.center === true,
+                focus,
+                allowForeign: params.allowForeign === true,
+              });
+            if (touchesSeat) {
+              return await runSeat(execConfigure, { respectPause: true });
+            }
+            return await execConfigure();
+          },
+          { respectPause: true },
+        );
+      }
+
+      case "desktop.close": {
+        return await runDesktop(
+          async () =>
+            await this.desktop.closeWindow(space, {
+              winId: typeof params.winId === "string" && params.winId ? params.winId : undefined,
+              force: params.force === true,
+              allowForeign: params.allowForeign === true,
+              signal: ctx.signal,
+            }),
+          { respectPause: true },
+        );
+      }
+
+      case "desktop.clipboard": {
+        const rawAction = params.action;
+        const action =
+          rawAction === undefined || rawAction === null || rawAction === ""
+            ? params.text !== undefined
+              ? "set"
+              : "get"
+            : String(rawAction);
+        const primary = params.primary === true;
+        const exec = this.desktop.getExec();
+
+        if (action === "get") {
+          return await getClipboard({ primary }, exec);
+        }
+        if (action === "set") {
+          if (params.text === undefined || params.text === null) {
+            throw new DeskError("INVALID_PARAMS", "Missing 'text' for clipboard set");
+          }
+          const text = String(params.text);
+          return await runSeat(
+            async () =>
+              await setClipboard(text, { sensitive: params.sensitive === true, primary }, exec),
+            { respectPause: true },
+          );
+        }
+        if (action === "clear") {
+          return await runSeat(async () => await clearClipboard({ primary }, exec), {
+            respectPause: true,
+          });
+        }
+        throw new DeskError(
+          "INVALID_PARAMS",
+          `Invalid clipboard action '${action}' (expected 'get', 'set', or 'clear')`,
+        );
+      }
+
       case "script.run": {
         const code = String(params.code || "");
         if (!code.trim()) throw new DeskError("INVALID_PARAMS", "Missing 'code'");
@@ -689,12 +1061,31 @@ export class DeskCore {
           viewport: (width, height, opts) => call("page.viewport", { width, height, ...opts }),
           notifyHuman: (message) => call("human.notify", { message }),
         };
+        const desktopApi: ScriptDesktopApi = {
+          windows: (opts) => call("desktop.windows", { ...opts }),
+          launch: (cmd, args, opts) => call("desktop.launch", { cmd, args, ...opts }),
+          use: (winId, opts) => call("desktop.use", { winId, ...opts }),
+          wait: (opts) => call("desktop.wait", { ...opts }),
+          shot: (opts) => call("desktop.shot", { ...opts }),
+          key: (key, opts) => call("desktop.key", { key, ...opts }),
+          type: (text, opts) => call("desktop.type", { text, ...opts }),
+          configure: (opts) => call("desktop.configure", { ...opts }),
+          focus: (opts) => call("desktop.focus", { ...opts }),
+          close: (winId, opts) =>
+            call("desktop.close", { ...(winId ? { winId } : {}), ...opts }),
+          clipboard: (opts) => call("desktop.clipboard", { ...opts }),
+        };
         try {
-          return await runDeskScript(code, api, {
-            space,
-            mode,
-            timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
-          });
+          return await runDeskScript(
+            code,
+            api,
+            {
+              space,
+              mode,
+              timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
+            },
+            desktopApi,
+          );
         } finally {
           scriptLife.abort();
         }
