@@ -508,7 +508,11 @@ describe("DeskCore", () => {
       if (method === "Runtime.evaluate") {
         const expr = String(params.expression || "");
         if (expr.includes("document.querySelector")) {
-          return { result: { value: ready } };
+          return {
+            result: {
+              value: ready ? { matched: true, url: "https://a.test", title: "" } : { matched: false },
+            },
+          };
         }
         if (expr === "window.__triggerReady = true") {
           ready = true;

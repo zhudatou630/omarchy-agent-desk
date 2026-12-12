@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -190,13 +190,32 @@ export interface AtspiRefEntry extends AtspiRefTarget {
   stableId: string;
 }
 
-export const defaultAtspiRunner: AtspiRunner = async (req, opts = {}) => {
+const ATSPI_MAX_STDOUT_BYTES = 8 * 1024 * 1024;
+const ATSPI_IDLE_TTL_MS = 5 * 60_000;
+const ATSPI_DEFAULT_MAX_REQUESTS = 200;
+
+function unrefChildStreams(child: ChildProcessWithoutNullStreams, unref: boolean): void {
+  const fn = unref ? "unref" : "ref";
+  if (unref) child.unref();
+  else child.ref();
+  for (const stream of [child.stdin, child.stdout, child.stderr]) {
+    const handle = (stream as unknown as { _handle?: { ref?: () => void; unref?: () => void } })
+      ?._handle;
+    handle?.[fn]?.();
+  }
+}
+
+export async function runOneShotAtspi(
+  req: AtspiHelperRequest,
+  opts: { timeoutMs?: number; signal?: AbortSignal; mutating?: boolean; helperScriptPath?: string } = {},
+): Promise<Record<string, unknown>> {
   throwIfAborted(opts.signal, "Desktop AT-SPI operation cancelled before completion");
   const timeoutMs = opts.timeoutMs ?? (opts.mutating ? 6000 : 8000);
   const mutating = Boolean(opts.mutating);
+  const scriptPath = opts.helperScriptPath ?? ATSPI_HELPER_PATH;
 
   return await new Promise<Record<string, unknown>>((resolve, reject) => {
-    const child = spawn("python3", [ATSPI_HELPER_PATH], {
+    const child = spawn("python3", [scriptPath], {
       stdio: ["pipe", "pipe", "pipe"],
       env: process.env,
     });
@@ -249,7 +268,7 @@ export const defaultAtspiRunner: AtspiRunner = async (req, opts = {}) => {
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
-      if (stdout.length < 8 * 1024 * 1024) stdout += chunk;
+      if (stdout.length < ATSPI_MAX_STDOUT_BYTES) stdout += chunk;
     });
 
     child.stderr.setEncoding("utf8");
@@ -296,7 +315,319 @@ export const defaultAtspiRunner: AtspiRunner = async (req, opts = {}) => {
     child.stdin.on("error", () => {});
     child.stdin.end(JSON.stringify(req), "utf8");
   });
-};
+}
+
+interface WarmAtspiSlot {
+  child: ChildProcessWithoutNullStreams;
+  busy: boolean;
+  mutatingInFlight: boolean;
+  dead: boolean;
+  requestCount: number;
+  stdoutBuf: string;
+  stderrTail: string;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  onLine: ((line: string) => void) | null;
+  onFatal: ((err: Error) => void) | null;
+}
+
+/**
+ * Keeps at most one idle warm `atspi-helper.py --server` child process to eliminate ~65-78ms
+ * Python/GI/Atspi startup on sequential requests.
+ *
+ * Concurrency invariant: NEVER queues behind a busy worker (avoids creating a second queue
+ * outside SpaceQueue pause/cancel/authorization checks). Concurrent calls while busy fall back
+ * cleanly to `runOneShotAtspi`. Any timeout or non-mutating abort kills ONLY its own worker.
+ */
+export class ReusableAtspiHelper {
+  private readonly helperScriptPath: string;
+  private readonly extraArgs: string[];
+  private readonly maxRequests: number;
+  private readonly idleTtlMs: number;
+  private slot: WarmAtspiSlot | null = null;
+
+  constructor(opts: { maxRequests?: number; idleTtlMs?: number; helperScriptPath?: string } = {}) {
+    this.helperScriptPath = opts.helperScriptPath ?? ATSPI_HELPER_PATH;
+    this.maxRequests =
+      typeof opts.maxRequests === "number" && opts.maxRequests > 0
+        ? Math.floor(opts.maxRequests)
+        : ATSPI_DEFAULT_MAX_REQUESTS;
+    // Give Python a slightly higher hard cap so TS always retires the slot deterministically
+    // after response N without racing the child's self-exit on request N+1.
+    this.extraArgs = ["--server", "--max-requests", String(this.maxRequests + 1)];
+    this.idleTtlMs = opts.idleTtlMs ?? ATSPI_IDLE_TTL_MS;
+  }
+
+  private destroySlot(
+    slot: WarmAtspiSlot,
+    killSignal: NodeJS.Signals | null = "SIGKILL",
+    abortReason?: string,
+  ): void {
+    if (slot.idleTimer) {
+      clearTimeout(slot.idleTimer);
+      slot.idleTimer = null;
+    }
+    const pendingFatal = slot.onFatal;
+    const wasMutating = slot.mutatingInFlight;
+    slot.dead = true;
+    slot.busy = false;
+    slot.mutatingInFlight = false;
+    slot.onLine = null;
+    slot.onFatal = null;
+    if (this.slot === slot) {
+      this.slot = null;
+    }
+    if (killSignal && slot.child.exitCode === null && !slot.child.killed) {
+      try {
+        slot.child.kill(killSignal);
+      } catch {}
+    }
+    if (pendingFatal && abortReason) {
+      const msg = wasMutating
+        ? `${abortReason}; outcome unknown — run desktop.snapshot to check state before retrying`
+        : abortReason;
+      pendingFatal(new DeskError("ATSPI_ERROR", msg));
+    }
+  }
+
+  private scheduleIdleReap(slot: WarmAtspiSlot): void {
+    if (slot.idleTimer) clearTimeout(slot.idleTimer);
+    if (slot.dead || slot.busy) return;
+    unrefChildStreams(slot.child, true);
+    slot.idleTimer = setTimeout(() => {
+      if (this.slot === slot && !slot.busy) {
+        this.destroySlot(slot, "SIGTERM");
+      }
+    }, this.idleTtlMs);
+    slot.idleTimer.unref();
+  }
+
+  private spawnSlot(): WarmAtspiSlot {
+    const child = spawn("python3", [this.helperScriptPath, ...this.extraArgs], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: process.env,
+    });
+    const slot: WarmAtspiSlot = {
+      child,
+      busy: false,
+      mutatingInFlight: false,
+      dead: false,
+      requestCount: 0,
+      stdoutBuf: "",
+      stderrTail: "",
+      idleTimer: null,
+      onLine: null,
+      onFatal: null,
+    };
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (slot.dead) return;
+      if (slot.stdoutBuf.length + chunk.length > ATSPI_MAX_STDOUT_BYTES) {
+        const fatal = slot.onFatal;
+        this.destroySlot(slot, "SIGKILL");
+        fatal?.(new DeskError("ATSPI_ERROR", "AT-SPI helper output exceeded 8 MiB limit"));
+        return;
+      }
+      slot.stdoutBuf += chunk;
+      const nl = slot.stdoutBuf.indexOf("\n");
+      if (nl >= 0) {
+        const line = slot.stdoutBuf.slice(0, nl);
+        slot.stdoutBuf = slot.stdoutBuf.slice(nl + 1);
+        const cb = slot.onLine;
+        slot.onLine = null;
+        cb?.(line);
+      }
+    });
+
+    // Always drain stderr so the helper can never wedge on a full OS pipe buffer.
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      if (slot.stderrTail.length < 8192) {
+        slot.stderrTail += chunk;
+      } else {
+        slot.stderrTail = (slot.stderrTail + chunk).slice(-8192);
+      }
+    });
+
+    child.stdin.on("error", () => {});
+
+    const handleExit = (err?: Error, code?: number | null) => {
+      if (slot.dead) return;
+      const fatal = slot.onFatal;
+      const tail = slot.stderrTail.trim();
+      const partialOut = slot.stdoutBuf.trim();
+      const onLine = slot.onLine;
+      this.destroySlot(slot, null);
+      // If helper wrote a complete JSON error envelope without trailing newline before exiting,
+      // deliver it to onLine so structured startup errors (e.g. D-Bus unavailable) are preserved.
+      if (partialOut && onLine) {
+        onLine(partialOut);
+        return;
+      }
+      if (fatal) {
+        const msg = err
+          ? `Failed to run AT-SPI helper: ${errorMessage(err)}`
+          : tail || `AT-SPI helper exited with code ${code ?? 1} before responding`;
+        fatal(new DeskError("ATSPI_ERROR", msg));
+      }
+    };
+
+    child.on("error", (err) => handleExit(err));
+    child.on("close", (code) => handleExit(undefined, code));
+
+    this.slot = slot;
+    return slot;
+  }
+
+  async run(
+    req: AtspiHelperRequest,
+    opts: { timeoutMs?: number; signal?: AbortSignal; mutating?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    throwIfAborted(opts.signal, "Desktop AT-SPI operation cancelled before completion");
+
+    // If the single warm slot is currently busy, run concurrently in a dedicated one-shot helper
+    // instead of queuing (preserves pause/abort/Space isolation with zero cross-Space blocking).
+    if (this.slot && this.slot.busy) {
+      return await runOneShotAtspi(req, { ...opts, helperScriptPath: this.helperScriptPath });
+    }
+
+    // Discard any already-exited idle warm child before deciding whether to reuse.
+    if (
+      this.slot &&
+      (this.slot.dead || this.slot.child.exitCode !== null || this.slot.child.killed || this.slot.child.stdin.destroyed)
+    ) {
+      this.destroySlot(this.slot, null);
+    }
+
+    const slot = this.slot ?? this.spawnSlot();
+    slot.busy = true;
+    slot.mutatingInFlight = Boolean(opts.mutating);
+    slot.stderrTail = "";
+    if (slot.idleTimer) {
+      clearTimeout(slot.idleTimer);
+      slot.idleTimer = null;
+    }
+    unrefChildStreams(slot.child, false);
+
+    const timeoutMs = opts.timeoutMs ?? (opts.mutating ? 6000 : 8000);
+    const mutating = Boolean(opts.mutating);
+
+    return await new Promise<Record<string, unknown>>((resolve, reject) => {
+      let settled = false;
+
+      const cleanupAbort = () => {
+        if (!mutating && opts.signal) {
+          opts.signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      const finishSuccess = (parsed: Record<string, unknown>) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupAbort();
+        slot.onLine = null;
+        slot.onFatal = null;
+        slot.busy = false;
+        slot.mutatingInFlight = false;
+        slot.requestCount += 1;
+        if (slot.requestCount >= this.maxRequests) {
+          this.destroySlot(slot, "SIGTERM");
+        } else if (!slot.dead) {
+          this.scheduleIdleReap(slot);
+        }
+        resolve(parsed);
+      };
+
+      const finishError = (err: Error, killSlot: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupAbort();
+        slot.onLine = null;
+        slot.onFatal = null;
+        slot.busy = false;
+        slot.mutatingInFlight = false;
+        if (killSlot) {
+          this.destroySlot(slot, "SIGKILL");
+        } else if (!slot.dead) {
+          this.scheduleIdleReap(slot);
+        }
+        reject(err);
+      };
+
+      const onAbort = () => {
+        if (settled || mutating) return;
+        finishError(new DeskError("CANCELLED", "Desktop AT-SPI query cancelled"), true);
+      };
+
+      if (!mutating && opts.signal) {
+        if (opts.signal.aborted) {
+          slot.busy = false;
+          this.scheduleIdleReap(slot);
+          reject(new DeskError("CANCELLED", "Desktop AT-SPI query cancelled"));
+          return;
+        }
+        opts.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      const timer = setTimeout(() => {
+        const msg = mutating
+          ? `AT-SPI ${req.op} timed out after ${timeoutMs}ms; outcome unknown — run desktop.snapshot to check state before retrying`
+          : `AT-SPI ${req.op} timed out after ${timeoutMs}ms`;
+        finishError(new DeskError("ATSPI_TIMEOUT", msg), true);
+      }, timeoutMs);
+
+      slot.onFatal = (err) => finishError(err, true);
+      slot.onLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          finishError(new DeskError("ATSPI_ERROR", "AT-SPI helper returned empty line"), true);
+          return;
+        }
+        try {
+          finishSuccess(JSON.parse(trimmed) as Record<string, unknown>);
+        } catch (err) {
+          finishError(
+            new DeskError(
+              "ATSPI_ERROR",
+              `Invalid JSON from AT-SPI helper: ${errorMessage(err)}${slot.stderrTail ? ` (${slot.stderrTail.trim()})` : ""}`,
+            ),
+            true,
+          );
+        }
+      };
+
+      try {
+        slot.child.stdin.write(`${JSON.stringify(req)}\n`, "utf8");
+      } catch (err) {
+        finishError(
+          new DeskError("ATSPI_ERROR", `Failed to write AT-SPI request: ${errorMessage(err)}`),
+          true,
+        );
+      }
+    });
+  }
+
+  dispose(): void {
+    if (this.slot) {
+      this.destroySlot(this.slot, "SIGTERM", "AT-SPI helper disposed while request was in flight");
+    }
+  }
+}
+
+const sharedAtspiHelper = new ReusableAtspiHelper();
+
+process.once("beforeExit", () => {
+  sharedAtspiHelper.dispose();
+});
+
+export function disposeReusableAtspiHelper(): void {
+  sharedAtspiHelper.dispose();
+}
+
+export const defaultAtspiRunner: AtspiRunner = async (req, opts = {}) =>
+  await sharedAtspiHelper.run(req, opts);
 
 export function toAtspiWindowSpec(win: WindowInfo): AtspiTargetWindowSpec {
   return {

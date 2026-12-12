@@ -571,8 +571,10 @@ describe("fillNode", () => {
       input.value = text;
     });
 
-    const res = await fillNode(fake.asClient(), "S1", "t1", 17, "query", { submit: true });
+    const res = await fillNode(fake.asClient(), "S1", "t1", 17, "query", { submit: true, targetId: "TAB-17" });
     assert.equal(res.outcome, "delivered");
+    const activateCalls = fake.calls.filter((c) => c.method === "Target.activateTarget");
+    assert.equal(activateCalls.length, 2, "must re-activate target before Enter in case a concurrent Space switched tabs");
     const keyCalls = fake.calls.filter((c) => c.method === "Input.dispatchKeyEvent");
     assert.equal(keyCalls.length, 2);
     assert.equal(keyCalls[0].params.type, "keyDown");
@@ -580,6 +582,55 @@ describe("fillNode", () => {
     assert.equal(keyCalls[0].params.windowsVirtualKeyCode, 13);
     assert.equal(keyCalls[1].params.type, "keyUp");
     assert.equal(keyCalls[1].params.key, "Enter");
+  });
+
+  it("reads merged page metadata AFTER change event handlers run", async () => {
+    const input = new FakeHTMLInputElement("");
+    const origDispatch = input.dispatchEvent.bind(input);
+    const fakeLocation = { href: "https://a.test/old" };
+    const fakeDoc = { title: "Old" };
+    input.dispatchEvent = (ev: FakeEvent) => {
+      const ok = origDispatch(ev);
+      if (ev.type === "change") {
+        fakeLocation.href = "https://a.test/updated";
+        fakeDoc.title = "Updated";
+      }
+      return ok;
+    };
+
+    const fake = new FakeCdp((method, params) => {
+      if (method === "DOM.resolveNode") return { object: { objectId: "OBJ-META" } };
+      if (method === "Input.insertText") {
+        input.value = String(params.text);
+        return {};
+      }
+      if (method === "Runtime.callFunctionOn") {
+        const fn = new Function(
+          "HTMLInputElement",
+          "HTMLTextAreaElement",
+          "Event",
+          "InputEvent",
+          "location",
+          "document",
+          `return (${String(params.functionDeclaration)});`,
+        )(FakeHTMLInputElement, FakeHTMLTextAreaElement, FakeEvent, FakeInputEvent, fakeLocation, fakeDoc) as (
+          ...a: unknown[]
+        ) => unknown;
+        const args = ((params.arguments as Array<{ value: unknown }>) || []).map((a) => a.value);
+        return { result: { value: fn.apply(input, args) } };
+      }
+      return {};
+    });
+
+    const res = await fillNode(fake.asClient(), "S1", "t1", 18, "hello");
+    assert.equal(res.outcome, "delivered");
+    assert.equal(res.url, "https://a.test/updated");
+    assert.equal(res.title, "Updated");
+    assert.equal(
+      fake.calls.filter((c) => c.method === "Runtime.evaluate").length,
+      0,
+      "should reuse post-change metadata without extra getPageMeta round-trip",
+    );
   });
 
   it("refuses readOnly / range inputs and refuses without submitting when verification fails", async () => {
@@ -837,7 +888,7 @@ describe("waitForCondition", () => {
         const expr = String(params.expression);
         if (expr.includes("textNeed")) {
           checks++;
-          return { result: { value: true } };
+          return { result: { value: { matched: true, url: "https://w.test", title: "" } } };
         }
         return { result: { value: { url: "https://w.test", title: "" } } };
       }
@@ -862,7 +913,7 @@ describe("waitForCondition", () => {
     const fake = new FakeCdp((method, params) => {
       if (method === "Runtime.evaluate") {
         const expr = String(params.expression);
-        if (expr.includes("textNeed")) return { result: { value: true } };
+        if (expr.includes("textNeed")) return { result: { value: { matched: true, url: "https://w.test", title: "" } } };
         return { result: { value: { url: "https://w.test", title: "" } } };
       }
       return {};
@@ -922,9 +973,20 @@ describe("clickNode", () => {
         if (method === "Runtime.callFunctionOn") {
           const decl = String(params.functionDeclaration);
           if (decl.includes("elementFromPoint")) {
+            const args = (params.arguments as Array<{ value: unknown }>) || [];
+            const probeInstalled = Boolean(args[0]?.value && args[1]?.value);
             return {
               result: {
-                value: { ok: false, reason: "COVERED", coveredBy: "div#modal.backdrop", x: 120, y: 80, width: 50, height: 20 },
+                value: {
+                  ok: false,
+                  reason: "COVERED",
+                  coveredBy: "div#modal.backdrop",
+                  x: 120,
+                  y: 80,
+                  width: 50,
+                  height: 20,
+                  probeInstalled,
+                },
               },
             };
           }
@@ -958,6 +1020,13 @@ describe("clickNode", () => {
       mouseEvents.map((e) => e.params.type),
       ["mouseMoved", "mousePressed", "mouseReleased"],
     );
+    assert.equal(
+      fake2.calls.filter(
+        (c) => c.method === "Runtime.evaluate" && String(c.params.expression || "").includes("__deskClickHandler"),
+      ).length,
+      0,
+      "click probe should be installed inside scrollAndMeasure without an extra Runtime.evaluate",
+    );
   });
 
   it("falls back to DOM el.click() and reports via: 'dom' when trusted click was not seen", async () => {
@@ -966,7 +1035,7 @@ describe("clickNode", () => {
       if (method === "Runtime.callFunctionOn") {
         const decl = String(params.functionDeclaration);
         if (decl.includes("elementFromPoint")) {
-          return { result: { value: { ok: true, x: 50, y: 60, width: 40, height: 20 } } };
+          return { result: { value: { ok: true, x: 50, y: 60, width: 40, height: 20, probeInstalled: true } } };
         }
         if (decl.includes("__deskClickSeen")) {
           // Simulate trusted click not observed -> fallback executed
@@ -982,5 +1051,11 @@ describe("clickNode", () => {
     const res = await clickNode(fake.asClient(), "S1", "t1", 99);
     assert.equal(res.outcome, "delivered");
     assert.deepEqual(res.data, { x: 50, y: 60, via: "dom" });
+    assert.equal(
+      fake.calls.filter(
+        (c) => c.method === "Runtime.evaluate" && String(c.params.expression || "").includes("__deskClickHandler"),
+      ).length,
+      0,
+    );
   });
 });

@@ -260,11 +260,13 @@ export const _desktopScriptApiInSync: [_MissingDesktopFromList, _MissingDesktopF
 
 // Messages between the daemon (parent) and the script worker.
 export type WorkerToParent =
+  | { type: "ready" }
   | { type: "call"; id: number; method: string; args: unknown[] }
   | { type: "log"; line: string }
   | { type: "done"; result: unknown }
   | { type: "error"; message: string };
 
 export type ParentToWorker =
+  | { type: "exec"; code: string; space: string; mode: string }
   | { type: "reply"; id: number; ok: true; result: unknown }
   | { type: "reply"; id: number; ok: false; error: { code: string; message: string } };

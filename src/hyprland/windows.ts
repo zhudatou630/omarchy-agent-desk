@@ -4,6 +4,12 @@ import { DeskError } from "../shared/errors.ts";
 import { sleep, throwIfAborted } from "../shared/util.ts";
 import { UNOWNED_SPACE } from "../daemon/spaces.ts";
 import { defaultDesktopExec, luaQuote, type DesktopExec } from "./exec.ts";
+import { HyprEventWakeup } from "./hypr-ipc.ts";
+import {
+  computeAgentWindowState,
+  type AgentWindowState,
+  type HyprMonitorSummary,
+} from "./workspace.ts";
 import {
   defaultAtspiRunner,
   normalizeUiRef,
@@ -94,6 +100,7 @@ export class DesktopWindowManager {
   private readonly winIdByStableId = new Map<string, string>();
   private readonly spaces = new Map<string, DesktopSpaceRecord>();
   private readonly uiRefRegistry = new WindowUiRefRegistry();
+  private readonly eventWakeup = new HyprEventWakeup();
   private syncChain: Promise<void> = Promise.resolve();
   private initialSyncDone = false;
   private scopesRecovered = false;
@@ -122,6 +129,17 @@ export class DesktopWindowManager {
 
   getAtspiRunner(): AtspiRunner {
     return this.atspi;
+  }
+
+  dispose(): void {
+    this.eventWakeup.close();
+  }
+
+  private beginEventWakeup() {
+    if (this.exec !== defaultDesktopExec || !process.env.HYPRLAND_INSTANCE_SIGNATURE) {
+      return undefined;
+    }
+    return this.eventWakeup.beginWindowWait();
   }
 
   ensureSpace(space: string): DesktopSpaceRecord {
@@ -228,24 +246,82 @@ export class DesktopWindowManager {
   /** Serialized so concurrent sync callers can never apply an older snapshot over a newer one. */
   async syncWindows(opts: { requireHyprland?: boolean } = {}): Promise<void> {
     const requireHyprland = Boolean(opts.requireHyprland);
-    const next = this.syncChain.catch(() => {}).then(() => this.doSyncWindows(requireHyprland));
+    const next = this.syncChain.catch(() => {}).then(async () => {
+      await this.doSyncWindows(requireHyprland, false);
+    });
     this.syncChain = next;
     await next;
   }
 
-  private async doSyncWindows(requireHyprland: boolean): Promise<void> {
+  /**
+   * Serialized on `syncChain`: fetches clients, activewindow, and monitors in a single read-only
+   * Hyprland BATCH (when available), updates window state, and returns AgentWindowState from the
+   * same snapshot so `status` does not query Hyprland twice.
+   */
+  async syncWindowsAndGetAgentState(
+    chromeClass: string,
+    hyprWorkspace: string,
+  ): Promise<AgentWindowState> {
+    let result: AgentWindowState = {
+      hyprlandAvailable: false,
+      windowOpen: false,
+      humanFocused: false,
+      specialVisible: false,
+    };
+    const next = this.syncChain.catch(() => {}).then(async () => {
+      const snap = await this.doSyncWindows(false, true);
+      if (!snap.hyprlandAvailable) {
+        result = {
+          hyprlandAvailable: false,
+          windowOpen: false,
+          humanFocused: false,
+          specialVisible: false,
+        };
+        return;
+      }
+      if (snap.clients && snap.active && snap.monitors) {
+        result = computeAgentWindowState(
+          chromeClass,
+          hyprWorkspace,
+          snap.clients,
+          snap.active,
+          snap.monitors,
+        );
+      } else {
+        result = {
+          hyprlandAvailable: true,
+          windowOpen: false,
+          humanFocused: false,
+          specialVisible: false,
+        };
+      }
+    });
+    this.syncChain = next;
+    await next;
+    return result;
+  }
+
+  private async doSyncWindows(
+    requireHyprland: boolean,
+    includeMonitors: boolean,
+  ): Promise<{
+    hyprlandAvailable: boolean;
+    clients?: HyprClientRaw[];
+    active?: HyprClientRaw;
+    monitors?: HyprMonitorSummary[];
+  }> {
     if (this.exec === defaultDesktopExec) {
       if (!process.env.HYPRLAND_INSTANCE_SIGNATURE) {
         if (requireHyprland) {
           throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
         }
-        return;
+        return { hyprlandAvailable: false };
       }
     } else if (!(await this.exec.isHyprlandAvailable())) {
       if (requireHyprland) {
         throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
       }
-      return;
+      return { hyprlandAvailable: false };
     }
 
     const isInitialSync = !this.initialSyncDone;
@@ -253,27 +329,51 @@ export class DesktopWindowManager {
       await this.recoverActiveScopes();
     }
 
-    let clientsRes;
-    let activeRes;
+    let clientsRaw: string;
+    let activeRaw: string;
+    let monitorsRaw: string | undefined;
     try {
-      [clientsRes, activeRes] = await Promise.all([
-        this.exec.runFile("hyprctl", ["clients", "-j"], { timeoutMs: 2500 }),
-        this.exec.runFile("hyprctl", ["activewindow", "-j"], { timeoutMs: 2500 }),
-      ]);
+      if (this.exec.batchHyprJson) {
+        const cmds = includeMonitors
+          ? (["j/clients", "j/activewindow", "j/monitors"] as const)
+          : (["j/clients", "j/activewindow"] as const);
+        const parts = await this.exec.batchHyprJson(cmds, { timeoutMs: 2500 });
+        clientsRaw = parts[0];
+        activeRaw = parts[1];
+        monitorsRaw = includeMonitors ? parts[2] : undefined;
+      } else if (includeMonitors) {
+        const [clientsRes, activeRes, monitorsRes] = await Promise.all([
+          this.exec.runFile("hyprctl", ["clients", "-j"], { timeoutMs: 2500 }),
+          this.exec.runFile("hyprctl", ["activewindow", "-j"], { timeoutMs: 2500 }),
+          this.exec.runFile("hyprctl", ["monitors", "-j"], { timeoutMs: 2500 }),
+        ]);
+        clientsRaw = clientsRes.stdout || "[]";
+        activeRaw = activeRes.stdout || "{}";
+        monitorsRaw = monitorsRes.stdout || "[]";
+      } else {
+        const [clientsRes, activeRes] = await Promise.all([
+          this.exec.runFile("hyprctl", ["clients", "-j"], { timeoutMs: 2500 }),
+          this.exec.runFile("hyprctl", ["activewindow", "-j"], { timeoutMs: 2500 }),
+        ]);
+        clientsRaw = clientsRes.stdout || "[]";
+        activeRaw = activeRes.stdout || "{}";
+      }
     } catch (err) {
       if (this.exec === defaultDesktopExec && !(await this.exec.isHyprlandAvailable())) {
         if (requireHyprland) {
           throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
         }
-        return;
+        return { hyprlandAvailable: false };
       }
       throw err;
     }
 
-    const clients = (JSON.parse(clientsRes.stdout || "[]") as HyprClientRaw[]).filter(
+    const allClients = JSON.parse(clientsRaw || "[]") as HyprClientRaw[];
+    const clients = allClients.filter(
       (c) => c.mapped !== false && Boolean(c.address),
     );
-    const active = JSON.parse(activeRes.stdout || "{}") as { stableId?: string; address?: string };
+    const active = JSON.parse(activeRaw || "{}") as HyprClientRaw;
+    const monitors = monitorsRaw !== undefined ? (JSON.parse(monitorsRaw || "[]") as HyprMonitorSummary[]) : undefined;
     const activeStableId = active.stableId || (active.address ? `addr:${active.address}` : "");
 
     const liveStableIds = new Set<string>();
@@ -414,6 +514,13 @@ export class DesktopWindowManager {
       ].join("; ");
       await this.exec.runFile("hyprctl", ["eval", lua], { timeoutMs: 2000 }).catch(() => {});
     }
+
+    return {
+      hyprlandAvailable: true,
+      clients: allClients,
+      active,
+      monitors,
+    };
   }
 
   async listWindows(space: string, includeAll = false): Promise<WindowInfo[]> {
@@ -670,6 +777,14 @@ export class DesktopWindowManager {
       config: this.config,
       exec: this.exec,
       syncWindows: (syncOpts) => this.syncWindows(syncOpts),
+      beginWindowWait: () =>
+        this.beginEventWakeup() ?? {
+          wait: async (ms) => {
+            await sleep(ms);
+            return false;
+          },
+          dispose: () => {},
+        },
       registerSpaceUnit: (spName, unit) => {
         this.ensureSpace(spName).units.add(unit);
       },
@@ -744,122 +859,129 @@ export class DesktopWindowManager {
     const titleNeedle = opts.titleContains?.toLowerCase();
     const pollSleepMs = wantSemantic ? 250 : 120;
 
-    while (Date.now() < deadline) {
-      throwIfAborted(opts.signal);
-      await this.syncWindows({ requireHyprland: true });
+    const waiter = !wantSemantic ? this.beginEventWakeup() : undefined;
+    try {
+      while (Date.now() < deadline) {
+        throwIfAborted(opts.signal);
+        await this.syncWindows({ requireHyprland: true });
 
-      if (opts.winId) {
-        const explicit = this.windowsById.get(opts.winId);
-        if (explicit) {
-          this.assertReadAllowed(explicit, space, Boolean(opts.allowForeign));
-        }
-      }
-
-      const matches = [...this.windowsById.values()].filter((w) => {
-        if (!includeForeign && w.space !== space) return false;
-        if (!opts.allowForeign && w.space !== space && w.space !== UNOWNED_SPACE) {
-          return false;
-        }
-        if (this.isBrowserWindow(w) || this.isProtectedSystemWindow(w)) {
-          return false;
-        }
-        if (opts.winId && w.winId !== opts.winId) return false;
-        if (
-          classNeedle &&
-          w.class.toLowerCase() !== classNeedle &&
-          w.initialClass.toLowerCase() !== classNeedle
-        ) {
-          return false;
-        }
-        if (titleNeedle && !w.title.toLowerCase().includes(titleNeedle)) return false;
-        return true;
-      });
-
-      if (!wantSemantic) {
-        if (opts.gone) {
-          if (matches.length === 0) return { outcome: "delivered" };
-        } else if (matches.length > 0) {
-          return { outcome: "delivered", window: this.toWindowInfo(matches[0]) };
-        }
-        const rem = deadline - Date.now();
-        if (rem <= 0) break;
-        await sleep(Math.min(pollSleepMs, rem));
-        continue;
-      }
-
-      // Semantic AT-SPI wait (text and/or role)
-      if (matches.length === 0) {
-        if (opts.gone) {
-          return { outcome: "delivered" };
-        }
-        const rem = deadline - Date.now();
-        if (rem <= 0) break;
-        await sleep(Math.min(pollSleepMs, rem));
-        continue;
-      }
-
-      if (opts.waitIfPaused && matches.some((w) => w.space !== space)) {
-        const didBlockOnPause = await opts.waitIfPaused();
-        if (didBlockOnPause) {
-          // Discard pre-pause window selection; re-sync and re-authorize after human takeover ends.
-          continue;
-        }
-      }
-
-      const remainingBeforeCall = deadline - Date.now();
-      if (remainingBeforeCall <= 0) break;
-
-      const candidates = matches.map((m) => toAtspiWindowSpec(this.toWindowInfo(m)));
-      const siblingsByWinId: Record<string, ReturnType<typeof toAtspiWindowSpec>[]> = {};
-      const otherPids = new Set<number>();
-      for (const m of matches) {
-        const ctx = this.getAtspiMatchContext(m);
-        siblingsByWinId[m.winId] = ctx.siblings.map(toAtspiWindowSpec);
-        for (const p of ctx.otherManagedPids) otherPids.add(p);
-      }
-
-      try {
-        const raw = await this.atspi(
-          {
-            op: "wait_query",
-            candidates,
-            siblingsByWinId,
-            otherManagedPids: [...otherPids],
-            ...(opts.role?.trim() ? { role: opts.role.trim() } : {}),
-            ...(opts.text?.trim() ? { text: opts.text.trim() } : {}),
-          },
-          { signal: opts.signal, timeoutMs: Math.max(80, Math.min(4000, remainingBeforeCall)) },
-        );
-        if (Date.now() > deadline) break;
-        if (raw.ok === true) {
-          const parsed = raw as unknown as AtspiWaitQueryResponse;
-          const items = parsed.results ?? [];
-          if (opts.gone) {
-            // Only treat gone=true as satisfied when every open candidate window returned an
-            // exhaustive "not_matched" (never on "incomplete", "unavailable", or "error").
-            if (items.length === matches.length && items.every((r) => r.status === "not_matched")) {
-              return { outcome: "delivered", window: this.toWindowInfo(matches[0]) };
-            }
-          } else {
-            const hit = items.find((r) => r.status === "matched");
-            if (hit) {
-              const hitWin = matches.find((m) => m.winId === hit.winId) ?? matches[0];
-              return {
-                outcome: "delivered",
-                window: this.toWindowInfo(hitWin),
-                ...(hit.matched ? { matched: hit.matched } : {}),
-              };
-            }
+        if (opts.winId) {
+          const explicit = this.windowsById.get(opts.winId);
+          if (explicit) {
+            this.assertReadAllowed(explicit, space, Boolean(opts.allowForeign));
           }
         }
-      } catch (err) {
-        if (err instanceof DeskError && err.code === "CANCELLED") throw err;
-        // Transient helper timeout/error: keep polling until deadline.
-      }
 
-      const rem = deadline - Date.now();
-      if (rem <= 0) break;
-      await sleep(Math.min(pollSleepMs, rem));
+        const matches = [...this.windowsById.values()].filter((w) => {
+          if (!includeForeign && w.space !== space) return false;
+          if (!opts.allowForeign && w.space !== space && w.space !== UNOWNED_SPACE) {
+            return false;
+          }
+          if (this.isBrowserWindow(w) || this.isProtectedSystemWindow(w)) {
+            return false;
+          }
+          if (opts.winId && w.winId !== opts.winId) return false;
+          if (
+            classNeedle &&
+            w.class.toLowerCase() !== classNeedle &&
+            w.initialClass.toLowerCase() !== classNeedle
+          ) {
+            return false;
+          }
+          if (titleNeedle && !w.title.toLowerCase().includes(titleNeedle)) return false;
+          return true;
+        });
+
+        if (!wantSemantic) {
+          if (opts.gone) {
+            if (matches.length === 0) return { outcome: "delivered" };
+          } else if (matches.length > 0) {
+            return { outcome: "delivered", window: this.toWindowInfo(matches[0]) };
+          }
+          const rem = deadline - Date.now();
+          if (rem <= 0) break;
+          const step = Math.min(pollSleepMs, rem);
+          if (waiter) await waiter.wait(step, opts.signal);
+          else await sleep(step);
+          continue;
+        }
+
+        // Semantic AT-SPI wait (text and/or role)
+        if (matches.length === 0) {
+          if (opts.gone) {
+            return { outcome: "delivered" };
+          }
+          const rem = deadline - Date.now();
+          if (rem <= 0) break;
+          await sleep(Math.min(pollSleepMs, rem));
+          continue;
+        }
+
+        if (opts.waitIfPaused && matches.some((w) => w.space !== space)) {
+          const didBlockOnPause = await opts.waitIfPaused();
+          if (didBlockOnPause) {
+            // Discard pre-pause window selection; re-sync and re-authorize after human takeover ends.
+            continue;
+          }
+        }
+
+        const remainingBeforeCall = deadline - Date.now();
+        if (remainingBeforeCall <= 0) break;
+
+        const candidates = matches.map((m) => toAtspiWindowSpec(this.toWindowInfo(m)));
+        const siblingsByWinId: Record<string, ReturnType<typeof toAtspiWindowSpec>[]> = {};
+        const otherPids = new Set<number>();
+        for (const m of matches) {
+          const ctx = this.getAtspiMatchContext(m);
+          siblingsByWinId[m.winId] = ctx.siblings.map(toAtspiWindowSpec);
+          for (const p of ctx.otherManagedPids) otherPids.add(p);
+        }
+
+        try {
+          const raw = await this.atspi(
+            {
+              op: "wait_query",
+              candidates,
+              siblingsByWinId,
+              otherManagedPids: [...otherPids],
+              ...(opts.role?.trim() ? { role: opts.role.trim() } : {}),
+              ...(opts.text?.trim() ? { text: opts.text.trim() } : {}),
+            },
+            { signal: opts.signal, timeoutMs: Math.max(80, Math.min(4000, remainingBeforeCall)) },
+          );
+          if (Date.now() > deadline) break;
+          if (raw.ok === true) {
+            const parsed = raw as unknown as AtspiWaitQueryResponse;
+            const items = parsed.results ?? [];
+            if (opts.gone) {
+              // Only treat gone=true as satisfied when every open candidate window returned an
+              // exhaustive "not_matched" (never on "incomplete", "unavailable", or "error").
+              if (items.length === matches.length && items.every((r) => r.status === "not_matched")) {
+                return { outcome: "delivered", window: this.toWindowInfo(matches[0]) };
+              }
+            } else {
+              const hit = items.find((r) => r.status === "matched");
+              if (hit) {
+                const hitWin = matches.find((m) => m.winId === hit.winId) ?? matches[0];
+                return {
+                  outcome: "delivered",
+                  window: this.toWindowInfo(hitWin),
+                  ...(hit.matched ? { matched: hit.matched } : {}),
+                };
+              }
+            }
+          }
+        } catch (err) {
+          if (err instanceof DeskError && err.code === "CANCELLED") throw err;
+          // Transient helper timeout/error: keep polling until deadline.
+        }
+
+        const rem = deadline - Date.now();
+        if (rem <= 0) break;
+        await sleep(Math.min(pollSleepMs, rem));
+      }
+    } finally {
+      waiter?.dispose();
     }
 
     return {
@@ -996,13 +1118,22 @@ export class DesktopWindowManager {
         ? Math.max(0, opts.graceMs)
         : defaultGrace;
     const deadline = Date.now() + graceMs;
-    while (Date.now() < deadline) {
-      throwIfAborted(opts.signal);
-      await this.syncWindows();
-      if (!this.winIdByStableId.has(win.stableId)) {
-        return { outcome: "delivered", closed: true, winId: win.winId };
+    const closeWaiter = this.beginEventWakeup();
+    try {
+      while (Date.now() < deadline) {
+        throwIfAborted(opts.signal);
+        await this.syncWindows();
+        if (!this.winIdByStableId.has(win.stableId)) {
+          return { outcome: "delivered", closed: true, winId: win.winId };
+        }
+        const rem = deadline - Date.now();
+        if (rem <= 0) break;
+        const step = Math.min(80, rem);
+        if (closeWaiter) await closeWaiter.wait(step, opts.signal);
+        else await sleep(step);
       }
-      await sleep(80);
+    } finally {
+      closeWaiter?.dispose();
     }
 
     if (opts.force) {

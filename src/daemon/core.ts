@@ -26,12 +26,12 @@ import {
   waitForCondition,
 } from "../browser/actions.ts";
 import {
+  disposeWarmScriptWorker,
   runDeskScript,
   type ScriptDeskApi,
   type ScriptDesktopApi,
 } from "../browser/runner.ts";
 import {
-  getAgentWindowState,
   notifyHuman,
   showAgentWorkspace,
   toggleSpecialWorkspace,
@@ -54,6 +54,7 @@ import {
 import {
   captureDesktopSnapshot,
   clickDesktopRef,
+  disposeReusableAtspiHelper,
   fillDesktopRef,
   normalizeUiRef,
   readDesktopWindowText,
@@ -506,6 +507,14 @@ export class DeskCore {
     return await this.invokeSystem(method, params, invokeCtx);
   }
 
+  private async syncBrowserTargets(mode: BrowserMode): Promise<void> {
+    const cdp = await this.lifecycle.connectIfRunning(mode, false).catch(() => null);
+    if (cdp) {
+      const targets = await cdp.getPageTargets().catch(() => null);
+      if (targets !== null) this.spaces.syncTargets(mode, targets);
+    }
+  }
+
   private async invokeSystem(
     method: string,
     params: Record<string, unknown>,
@@ -515,18 +524,19 @@ export class DeskCore {
 
     switch (method) {
       case "status": {
-        for (const m of ["workspace", "ephemeral"] as const) {
-          const cdp = await this.lifecycle.connectIfRunning(m, false).catch(() => null);
-          if (cdp) {
-            const targets = await cdp.getPageTargets().catch(() => null);
-            if (targets !== null) this.spaces.syncTargets(m, targets);
-          }
-        }
-        await this.desktop.syncWindows().catch(() => {});
-        const hypr = await getAgentWindowState(
-          this.config.chromeClass,
-          this.config.hyprWorkspace,
-        );
+        const [, , hypr] = await Promise.all([
+          this.syncBrowserTargets("workspace"),
+          this.syncBrowserTargets("ephemeral"),
+          this.desktop
+            .syncWindowsAndGetAgentState(this.config.chromeClass, this.config.hyprWorkspace)
+            .catch(async () => ({
+              hyprlandAvailable: await this.desktop.getExec().isHyprlandAvailable().catch(() => false),
+              windowOpen: false,
+              humanFocused: false,
+              specialVisible: false,
+              queryFailed: true,
+            })),
+        ]);
         return {
           pid: process.pid,
           socketPath: this.config.socketPath,
@@ -611,14 +621,11 @@ export class DeskCore {
       }
 
       case "space.list": {
-        for (const m of ["workspace", "ephemeral"] as const) {
-          const cdp = await this.lifecycle.connectIfRunning(m, false).catch(() => null);
-          if (cdp) {
-            const targets = await cdp.getPageTargets().catch(() => null);
-            if (targets !== null) this.spaces.syncTargets(m, targets);
-          }
-        }
-        await this.desktop.syncWindows().catch(() => {});
+        await Promise.all([
+          this.syncBrowserTargets("workspace"),
+          this.syncBrowserTargets("ephemeral"),
+          this.desktop.syncWindows().catch(() => {}),
+        ]);
         return {
           spaces: this.spaces.listSpaces(),
           desktopSpaces: this.desktop.listSpaces(),
@@ -1077,6 +1084,7 @@ export class DeskCore {
               outPath,
               fullPage: params.fullPage === true,
               includeBase64: params.includeBase64 === true,
+              skipActivateWait: mode === "ephemeral",
             }),
         );
       }
@@ -1549,6 +1557,9 @@ export class DeskCore {
 
   async shutdown(): Promise<void> {
     clearInterval(this.reaper);
+    this.desktop.dispose();
+    disposeWarmScriptWorker();
+    disposeReusableAtspiHelper();
     await this.lifecycle.shutdown();
   }
 }

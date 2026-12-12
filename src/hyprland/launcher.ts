@@ -1,11 +1,10 @@
 import {
   existsSync,
-  readdirSync,
   readFileSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { readdir, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DeskConfig } from "../shared/config.ts";
@@ -20,6 +19,7 @@ import {
   throwIfAborted,
 } from "../shared/util.ts";
 import { UNOWNED_SPACE } from "../daemon/spaces.ts";
+import { HyprSocketError } from "./hypr-ipc.ts";
 import { luaQuote, type DesktopExec } from "./exec.ts";
 
 export const BROWSER_WINDOW_SPACE = "browser";
@@ -54,6 +54,10 @@ export interface LaunchDesktopAppContext {
   config: Pick<DeskConfig, "runtimeDir" | "hyprWorkspace">;
   exec: DesktopExec;
   syncWindows(opts?: { requireHyprland?: boolean }): Promise<void>;
+  beginWindowWait?: () => {
+    wait: (maxMs: number, signal?: AbortSignal) => Promise<boolean>;
+    dispose: () => void;
+  };
   registerSpaceUnit(space: string, unit: string): void;
   unregisterSpaceUnit(space: string, unit: string): void;
   findWindowByUnit(unit: string): WindowInfo | undefined;
@@ -68,16 +72,34 @@ function safeUnlink(path: string | undefined): void {
   } catch {}
 }
 
+const LAUNCH_PRUNE_THROTTLE_MS = 5 * 60_000;
+const lastLaunchPruneByDir = new Map<string, number>();
+const activeLaunchPruneDirs = new Set<string>();
+
 export function pruneStaleLaunchFiles(launchDir: string): void {
-  const cutoff = Date.now() - STALE_LAUNCH_FILE_MS;
-  try {
-    for (const name of readdirSync(launchDir)) {
-      const file = join(launchDir, name);
-      try {
-        if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
-      } catch {}
+  const now = Date.now();
+  const last = lastLaunchPruneByDir.get(launchDir) ?? 0;
+  if (now - last < LAUNCH_PRUNE_THROTTLE_MS || activeLaunchPruneDirs.has(launchDir)) return;
+  lastLaunchPruneByDir.set(launchDir, now);
+  activeLaunchPruneDirs.add(launchDir);
+  const cutoff = now - STALE_LAUNCH_FILE_MS;
+
+  void (async () => {
+    try {
+      const names = await readdir(launchDir);
+      for (const name of names) {
+        const file = join(launchDir, name);
+        try {
+          const st = await stat(file);
+          if (st.mtimeMs < cutoff) await unlink(file);
+        } catch {}
+      }
+    } catch {
+      lastLaunchPruneByDir.delete(launchDir);
+    } finally {
+      activeLaunchPruneDirs.delete(launchDir);
     }
-  } catch {}
+  })();
 }
 
 export function encodeSpaceHex(space: string): string {
@@ -273,6 +295,21 @@ export async function launchDesktopApp(
       throw new DeskError("HYPRCTL_ERROR", `hyprctl eval hl.exec_cmd failed: ${res.stdout.trim()}`);
     }
   } catch (err) {
+    if (err instanceof HyprSocketError && err.dispatched) {
+      // Hyprland may have executed hl.exec_cmd before the socket closed/timed out: never drop
+      // scope tracking unless we confirm the unit stopped, and warn caller not to blindly retry.
+      const stopped = await stopScopeUnit(ctx.exec, unit);
+      if (stopped) {
+        ctx.unregisterSpaceUnit(space, unit);
+        safeUnlink(waitingPath);
+        safeUnlink(statusPath);
+        safeUnlink(specPath);
+      }
+      throw new DeskError(
+        "LAUNCH_UNKNOWN",
+        `'${cmd}' launch dispatch outcome unknown (${err.message}); check desktop.windows before retrying`,
+      );
+    }
     ctx.unregisterSpaceUnit(space, unit);
     safeUnlink(waitingPath);
     safeUnlink(statusPath);
@@ -295,6 +332,7 @@ export async function launchDesktopApp(
   let shouldStopUnitOnExit = true;
   let cachedExitZeroStatus: LaunchStatusPayload | undefined;
 
+  const waiter = ctx.beginWindowWait?.();
   try {
     while (Date.now() < deadline) {
       throwIfAborted(opts.signal);
@@ -369,11 +407,19 @@ export async function launchDesktopApp(
         }
       }
 
-      await sleep(120);
+      const rem = deadline - Date.now();
+      if (rem <= 0) break;
+      const step = Math.min(120, rem);
+      if (waiter) {
+        await waiter.wait(step, opts.signal);
+      } else {
+        await sleep(step);
+      }
     }
 
     throw new DeskError("LAUNCH_NO_WINDOW", `'${cmd}' did not open a window within ${timeoutMs}ms`);
   } finally {
+    waiter?.dispose();
     safeUnlink(waitingPath);
     safeUnlink(statusPath);
     safeUnlink(specPath);

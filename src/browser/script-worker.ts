@@ -16,7 +16,9 @@ import {
 } from "./script-api.ts";
 
 const port = parentPort!;
-const { code, space, mode } = workerData as { code: string; space: string; mode: string };
+const initData = workerData as
+  | { standby: true }
+  | { standby?: false; code: string; space: string; mode: string };
 
 function post(msg: WorkerToParent): void {
   port.postMessage(msg);
@@ -178,26 +180,42 @@ for (const name of DESKTOP_SCRIPT_API_METHODS) {
 const fmt = (args: unknown[]) =>
   args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ");
 
-const sandbox = {
-  desk: api,
-  page: api,
-  desktop,
-  space,
-  mode,
-  sleep: (ms: number) => new Promise((r) => setTimeout(r, Math.min(Number(ms) || 0, 30_000))),
-  console: {
-    log: (...args: unknown[]) => post({ type: "log", line: fmt(args) }),
-    warn: (...args: unknown[]) => post({ type: "log", line: `[warn] ${fmt(args)}` }),
-    error: (...args: unknown[]) => post({ type: "log", line: `[error] ${fmt(args)}` }),
-  },
-};
+async function executeScript(code: string, space: string, mode: string): Promise<void> {
+  const sandbox = {
+    desk: api,
+    page: api,
+    desktop,
+    space,
+    mode,
+    sleep: (ms: number) => new Promise((r) => setTimeout(r, Math.min(Number(ms) || 0, 30_000))),
+    console: {
+      log: (...args: unknown[]) => post({ type: "log", line: fmt(args) }),
+      warn: (...args: unknown[]) => post({ type: "log", line: `[warn] ${fmt(args)}` }),
+      error: (...args: unknown[]) => post({ type: "log", line: `[error] ${fmt(args)}` }),
+    },
+  };
 
-try {
-  const context = vm.createContext(sandbox);
-  const script = new vm.Script(`(async () => {\n${code}\n})()`, { filename: "desk-run.js" });
-  const result = await (script.runInContext(context) as Promise<unknown>);
-  // Results travel back over JSON-RPC anyway; normalize to plain JSON here.
-  post({ type: "done", result: result === undefined ? null : JSON.parse(JSON.stringify(result)) });
-} catch (err) {
-  post({ type: "error", message: err instanceof Error ? (err.stack || err.message) : String(err) });
+  try {
+    const context = vm.createContext(sandbox);
+    const script = new vm.Script(`(async () => {\n${code}\n})()`, { filename: "desk-run.js" });
+    const result = await (script.runInContext(context) as Promise<unknown>);
+    // Results travel back over JSON-RPC anyway; normalize to plain JSON here.
+    post({ type: "done", result: result === undefined ? null : JSON.parse(JSON.stringify(result)) });
+  } catch (err) {
+    post({ type: "error", message: err instanceof Error ? (err.stack || err.message) : String(err) });
+  }
+}
+
+if (initData.standby === true) {
+  let started = false;
+  const onExec = (msg: ParentToWorker) => {
+    if (msg.type !== "exec" || started) return;
+    started = true;
+    port.off("message", onExec);
+    void executeScript(msg.code, msg.space, msg.mode);
+  };
+  port.on("message", onExec);
+  post({ type: "ready" });
+} else {
+  await executeScript(initData.code, initData.space, initData.mode);
 }

@@ -1,25 +1,44 @@
-import { mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { mkdirSync } from "node:fs";
+import { readdir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { DeskError } from "./errors.ts";
 
 const SHOT_MAX_AGE_MS = 24 * 3_600_000;
+const PRUNE_THROTTLE_MS = 5 * 60_000;
+const lastPruneByDir = new Map<string, number>();
+const activePruneDirs = new Set<string>();
 
 export function ensureDir(dir: string, mode = 0o700): void {
   mkdirSync(dir, { recursive: true, mode });
 }
 
 export function pruneOldShots(shotsDir: string): void {
-  const cutoff = Date.now() - SHOT_MAX_AGE_MS;
-  try {
-    for (const name of readdirSync(shotsDir)) {
-      // Only our own auto-named files (`<epochMs>-<label>.png`), in case shotsDir points at a user folder.
-      if (!/^\d{13}-[A-Za-z0-9._-]+\.png$/.test(name)) continue;
-      const file = join(shotsDir, name);
-      try {
-        if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
-      } catch {}
+  const now = Date.now();
+  const last = lastPruneByDir.get(shotsDir) ?? 0;
+  if (now - last < PRUNE_THROTTLE_MS || activePruneDirs.has(shotsDir)) return;
+  lastPruneByDir.set(shotsDir, now);
+  activePruneDirs.add(shotsDir);
+  const cutoff = now - SHOT_MAX_AGE_MS;
+
+  void (async () => {
+    try {
+      const names = await readdir(shotsDir);
+      for (const name of names) {
+        // Only our own auto-named files (`<epochMs>-<label>.png`), in case shotsDir points at a user folder.
+        if (!/^\d{13}-[A-Za-z0-9._-]+\.png$/.test(name)) continue;
+        const file = join(shotsDir, name);
+        try {
+          const st = await stat(file);
+          if (st.mtimeMs < cutoff) await unlink(file);
+        } catch {}
+      }
+    } catch {
+      // Allow retry sooner if directory wasn't readable yet.
+      lastPruneByDir.delete(shotsDir);
+    } finally {
+      activePruneDirs.delete(shotsDir);
     }
-  } catch {}
+  })();
 }
 
 export function throwIfAborted(

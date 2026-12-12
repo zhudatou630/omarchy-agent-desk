@@ -1615,27 +1615,89 @@ def handle_wait_query(session_bus, req):
     return {"ok": True, "results": results}
 
 
+def prepare_fresh_atspi_state():
+    """
+    Disable and clear libatspi's local Accessible cache before each request so a persistent
+    --server worker always queries live D-Bus state (never stale states, names, or children).
+    Note: intentionally avoids GLib.MainContext.default().iteration() because dispatching
+    libatspi's background D-Bus handlers on the default context can block synchronously.
+    """
+    try:
+        desktop = Atspi.get_desktop(0)
+        if desktop is not None:
+            try:
+                desktop.set_cache_mask(Atspi.Cache.NONE)
+            except Exception:
+                pass
+            try:
+                desktop.clear_cache()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def dispatch_request(session_bus, req):
+    op = req.get("op")
+    if op == "tree":
+        return handle_tree(session_bus, req)
+    if op == "click":
+        return handle_click(session_bus, req)
+    if op == "fill":
+        return handle_fill(session_bus, req)
+    if op == "wait_query":
+        return handle_wait_query(session_bus, req)
+    return {"ok": False, "code": "INVALID_PARAMS", "message": f"Unknown helper op: {op}"}
+
+
+def run_server_loop(max_requests=200):
+    session_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    Atspi.init()
+    handled = 0
+
+    for line in sys.stdin:
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            req = json.loads(raw)
+            if not isinstance(req, dict):
+                out = {"ok": False, "code": "INVALID_PARAMS", "message": "Request must be a JSON object"}
+            else:
+                prepare_fresh_atspi_state()
+                out = dispatch_request(session_bus, req)
+        except Exception as exc:
+            out = {"ok": False, "code": "ATSPI_ERROR", "message": str(exc)}
+
+        sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        handled += 1
+        if max_requests > 0 and handled >= max_requests:
+            break
+
+
 def main():
+    if "--server" in sys.argv[1:]:
+        max_req = 200
+        argv = sys.argv[1:]
+        for i, arg in enumerate(argv):
+            if arg == "--max-requests" and i + 1 < len(argv):
+                try:
+                    max_req = max(1, int(argv[i + 1]))
+                except ValueError:
+                    pass
+        run_server_loop(max_requests=max_req)
+        return
+
     raw = sys.stdin.read()
     if not raw.strip():
         print(json.dumps({"ok": False, "code": "INVALID_PARAMS", "message": "Empty helper request"}))
         return
 
     req = json.loads(raw)
-    op = req.get("op")
     session_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     Atspi.init()
-
-    if op == "tree":
-        out = handle_tree(session_bus, req)
-    elif op == "click":
-        out = handle_click(session_bus, req)
-    elif op == "fill":
-        out = handle_fill(session_bus, req)
-    elif op == "wait_query":
-        out = handle_wait_query(session_bus, req)
-    else:
-        out = {"ok": False, "code": "INVALID_PARAMS", "message": f"Unknown helper op: {op}"}
+    out = dispatch_request(session_bus, req)
 
     sys.stdout.write(json.dumps(out, ensure_ascii=False))
     sys.stdout.flush()
@@ -1645,5 +1707,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        sys.stdout.write(json.dumps({"ok": False, "code": "ATSPI_ERROR", "message": str(exc)}, ensure_ascii=False))
+        suffix = "\n" if "--server" in sys.argv[1:] else ""
+        sys.stdout.write(json.dumps({"ok": False, "code": "ATSPI_ERROR", "message": str(exc)}, ensure_ascii=False) + suffix)
         sys.stdout.flush()

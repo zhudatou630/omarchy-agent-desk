@@ -15,7 +15,15 @@ interface HyprMonitorInfo {
 }
 
 async function getMonitorsAndAssertDpms(exec: DesktopExec): Promise<HyprMonitorInfo[]> {
-  const res = await exec.runFile("hyprctl", ["monitors", "-j"], { timeoutMs: 2000 });
+  let res;
+  try {
+    res = await exec.runFile("hyprctl", ["monitors", "-j"], { timeoutMs: 2000 });
+  } catch (err) {
+    if (exec === defaultDesktopExec && !(await exec.isHyprlandAvailable())) {
+      throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
+    }
+    throw err;
+  }
   const monitors = JSON.parse(res.stdout || "[]") as HyprMonitorInfo[];
   if (monitors.length > 0 && !monitors.some((m) => m.dpmsStatus !== false)) {
     throw new DeskError(
@@ -38,7 +46,11 @@ export async function captureDesktopShot(
   },
   exec: DesktopExec = defaultDesktopExec,
 ): Promise<DesktopShotResult> {
-  if (!(await exec.isHyprlandAvailable())) {
+  if (exec === defaultDesktopExec) {
+    if (!process.env.HYPRLAND_INSTANCE_SIGNATURE) {
+      throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
+    }
+  } else if (!(await exec.isHyprlandAvailable())) {
     throw new DeskError("HYPRLAND_UNAVAILABLE", "Hyprland is not running in this session");
   }
 

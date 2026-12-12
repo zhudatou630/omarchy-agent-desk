@@ -9,18 +9,49 @@ export interface AgentWindowState {
   workspace?: string;
   humanFocused: boolean;
   specialVisible: boolean;
+  /** True when Hyprland was reachable but reading clients/monitors failed (visibility unknown). */
+  queryFailed?: boolean;
 }
 
-interface HyprClient {
-  pid: number;
-  class: string;
-  initialClass: string;
-  title: string;
-  workspace?: { id: number; name: string };
+export interface HyprClientSummary {
+  pid?: number;
+  class?: string;
+  initialClass?: string;
+  title?: string;
+  workspace?: { id?: number; name?: string };
 }
 
-interface HyprMonitor {
-  specialWorkspace?: { id: number; name: string };
+export interface HyprMonitorSummary {
+  specialWorkspace?: { id?: number; name?: string };
+}
+
+export function computeAgentWindowState(
+  chromeClass: string,
+  hyprWorkspace: string,
+  clients: readonly HyprClientSummary[],
+  active: Partial<HyprClientSummary>,
+  monitors: readonly HyprMonitorSummary[],
+): AgentWindowState {
+  const matched = clients.find(
+    (c) => c.class === chromeClass || c.initialClass === chromeClass,
+  );
+  const specialVisible = monitors.some(
+    (m) => m.specialWorkspace?.name === hyprWorkspace,
+  );
+  const humanFocused = Boolean(
+    active.class === chromeClass || active.initialClass === chromeClass,
+  );
+
+  return {
+    hyprlandAvailable: true,
+    windowOpen: Boolean(matched),
+    pid: matched?.pid,
+    class: matched?.class,
+    title: matched?.title,
+    workspace: matched?.workspace?.name,
+    humanFocused,
+    specialVisible,
+  };
 }
 
 export async function launchInSpecialWorkspace(
@@ -51,8 +82,9 @@ export async function showAgentWorkspace(
   exec: DesktopExec = defaultDesktopExec,
 ): Promise<{ shown: boolean; windowOpen: boolean }> {
   const state = await getAgentWindowState(chromeClass, workspace, exec);
-  if (!state.hyprlandAvailable) {
-    return { shown: false, windowOpen: false };
+  if (!state.hyprlandAvailable || state.queryFailed) {
+    // Never blindly toggle_special when current visibility is unknown (could hide a visible drawer).
+    return { shown: false, windowOpen: state.windowOpen };
   }
   let shown = state.specialVisible;
   if (!shown) {
@@ -74,7 +106,15 @@ export async function getAgentWindowState(
   hyprWorkspace = "special:agent",
   exec: DesktopExec = defaultDesktopExec,
 ): Promise<AgentWindowState> {
-  if (!(await exec.isHyprlandAvailable())) {
+  if (exec === defaultDesktopExec && !process.env.HYPRLAND_INSTANCE_SIGNATURE) {
+    return {
+      hyprlandAvailable: false,
+      windowOpen: false,
+      humanFocused: false,
+      specialVisible: false,
+    };
+  }
+  if (exec !== defaultDesktopExec && !(await exec.isHyprlandAvailable())) {
     return {
       hyprlandAvailable: false,
       windowOpen: false,
@@ -84,42 +124,45 @@ export async function getAgentWindowState(
   }
 
   try {
-    const [clientsRes, activeRes, monitorsRes] = await Promise.all([
-      exec.runFile("hyprctl", ["clients", "-j"], { timeoutMs: 2000 }),
-      exec.runFile("hyprctl", ["activewindow", "-j"], { timeoutMs: 2000 }),
-      exec.runFile("hyprctl", ["monitors", "-j"], { timeoutMs: 2000 }),
-    ]);
+    let clientsRaw: string;
+    let activeRaw: string;
+    let monitorsRaw: string;
+    if (exec.batchHyprJson) {
+      [clientsRaw, activeRaw, monitorsRaw] = await exec.batchHyprJson(
+        ["j/clients", "j/activewindow", "j/monitors"],
+        { timeoutMs: 2000 },
+      );
+    } else {
+      const [clientsRes, activeRes, monitorsRes] = await Promise.all([
+        exec.runFile("hyprctl", ["clients", "-j"], { timeoutMs: 2000 }),
+        exec.runFile("hyprctl", ["activewindow", "-j"], { timeoutMs: 2000 }),
+        exec.runFile("hyprctl", ["monitors", "-j"], { timeoutMs: 2000 }),
+      ]);
+      clientsRaw = clientsRes.stdout || "[]";
+      activeRaw = activeRes.stdout || "{}";
+      monitorsRaw = monitorsRes.stdout || "[]";
+    }
 
-    const clients = JSON.parse(clientsRes.stdout || "[]") as HyprClient[];
-    const active = JSON.parse(activeRes.stdout || "{}") as Partial<HyprClient>;
-    const monitors = JSON.parse(monitorsRes.stdout || "[]") as HyprMonitor[];
+    const clients = JSON.parse(clientsRaw || "[]") as HyprClientSummary[];
+    const active = JSON.parse(activeRaw || "{}") as Partial<HyprClientSummary>;
+    const monitors = JSON.parse(monitorsRaw || "[]") as HyprMonitorSummary[];
 
-    const matched = clients.find(
-      (c) => c.class === chromeClass || c.initialClass === chromeClass,
-    );
-    const specialVisible = monitors.some(
-      (m) => m.specialWorkspace?.name === hyprWorkspace,
-    );
-    const humanFocused = Boolean(
-      active.class === chromeClass || active.initialClass === chromeClass,
-    );
-
-    return {
-      hyprlandAvailable: true,
-      windowOpen: Boolean(matched),
-      pid: matched?.pid,
-      class: matched?.class,
-      title: matched?.title,
-      workspace: matched?.workspace?.name,
-      humanFocused,
-      specialVisible,
-    };
+    return computeAgentWindowState(chromeClass, hyprWorkspace, clients, active, monitors);
   } catch {
+    if (exec === defaultDesktopExec && !(await exec.isHyprlandAvailable())) {
+      return {
+        hyprlandAvailable: false,
+        windowOpen: false,
+        humanFocused: false,
+        specialVisible: false,
+      };
+    }
     return {
       hyprlandAvailable: true,
       windowOpen: false,
       humanFocused: false,
       specialVisible: false,
+      queryFailed: true,
     };
   }
 }

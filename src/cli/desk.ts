@@ -1525,9 +1525,15 @@ function isMainModule(): boolean {
   }
 }
 
-if (isMainModule()) {
-  main().catch((err) => {
+export async function runCliMain(): Promise<void> {
+  try {
+    await main();
+  } catch (err) {
     console.error(`desk: ${errorMessage(err)}`);
     process.exit(1);
-  });
+  }
+}
+
+if (isMainModule()) {
+  void runCliMain();
 }

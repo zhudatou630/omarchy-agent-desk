@@ -80,15 +80,9 @@ function axStr(v?: RawAxValue): string {
   return String(v.value).replace(/\s+/g, " ").trim();
 }
 
-function getProp(node: RawAxNode, name: string): unknown {
-  if (!node.properties) return undefined;
-  const hit = node.properties.find((p) => p.name === name);
-  return hit?.value?.value;
-}
-
-function isPasswordField(node: RawAxNode, role: string, name: string): boolean {
+function isPasswordField(role: string, name: string, roledescription: unknown): boolean {
   if (role !== "textbox") return false;
-  if (getProp(node, "roledescription") === "password") return true;
+  if (roledescription === "password") return true;
   if (/password|密码|passcode|secret|token/i.test(name)) return true;
   return false;
 }
@@ -141,13 +135,52 @@ export function buildSnapshotFromAxTree(
     const name = axStr(node.name);
     const valueRaw = axStr(node.value);
     const description = axStr(node.description);
-    const focusable = getProp(node, "focusable") === true;
-    const editable = Boolean(getProp(node, "editable"));
-    const disabled = getProp(node, "disabled") === true;
-    const expanded = typeof getProp(node, "expanded") === "boolean" ? (getProp(node, "expanded") as boolean) : undefined;
-    const selected = typeof getProp(node, "selected") === "boolean" ? (getProp(node, "selected") as boolean) : undefined;
-    const focused = getProp(node, "focused") === true;
-    const checkedRaw = getProp(node, "checked");
+
+    let focusable = false;
+    let editable = false;
+    let disabled = false;
+    let expanded: boolean | undefined;
+    let selected: boolean | undefined;
+    let focused = false;
+    let checkedRaw: unknown;
+    let level: number | undefined;
+    let roledescription: unknown;
+
+    if (node.properties) {
+      for (const prop of node.properties) {
+        const val = prop.value?.value;
+        switch (prop.name) {
+          case "focusable":
+            focusable = val === true;
+            break;
+          case "editable":
+            editable = Boolean(val);
+            break;
+          case "disabled":
+            disabled = val === true;
+            break;
+          case "expanded":
+            if (typeof val === "boolean") expanded = val;
+            break;
+          case "selected":
+            if (typeof val === "boolean") selected = val;
+            break;
+          case "focused":
+            focused = val === true;
+            break;
+          case "checked":
+            checkedRaw = val;
+            break;
+          case "level":
+            if (typeof val === "number") level = val;
+            break;
+          case "roledescription":
+            roledescription = val;
+            break;
+        }
+      }
+    }
+
     const checked = checkedRaw === "true" || checkedRaw === true
       ? true
       : checkedRaw === "mixed"
@@ -155,8 +188,6 @@ export function buildSnapshotFromAxTree(
         : checkedRaw === "false" || checkedRaw === false
           ? false
           : undefined;
-    const levelRaw = getProp(node, "level");
-    const level = typeof levelRaw === "number" ? levelRaw : undefined;
 
     const isInteractive =
       !node.ignored &&
@@ -186,7 +217,7 @@ export function buildSnapshotFromAxTree(
             : `@e${refCounter++}`
           : "";
       const safeValue = valueRaw
-        ? isPasswordField(node, role, name)
+        ? isPasswordField(role, name, roledescription)
           ? "***"
           : valueRaw.slice(0, 120)
         : undefined;

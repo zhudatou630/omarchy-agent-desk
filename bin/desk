@@ -1,4 +1,14 @@
-#!/usr/bin/env bash
-set -euo pipefail
-SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
-exec node "${SCRIPT_DIR}/../src/cli/desk.ts" "$@"
+#!/usr/bin/env node
+import { enableCompileCache } from "node:module";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+if (!process.env.NODE_DISABLE_COMPILE_CACHE) {
+  try {
+    const cacheBase = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
+    enableCompileCache(join(cacheBase, "omarchy-agent-desk", "v8-cache"));
+  } catch {}
+}
+
+const { runCliMain } = await import("../src/cli/desk.ts");
+await runCliMain();

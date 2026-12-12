@@ -274,16 +274,26 @@ interface ActiveSeatSnapshot {
 }
 
 async function snapshotSeat(exec: DesktopExec, hyprWorkspace: string): Promise<ActiveSeatSnapshot> {
-  const [activeRes, monitorsRes] = await Promise.all([
-    exec.runFile("hyprctl", ["activewindow", "-j"], { timeoutMs: 2000 }),
-    exec.runFile("hyprctl", ["monitors", "-j"], { timeoutMs: 2000 }),
-  ]);
-  const active = JSON.parse(activeRes.stdout || "{}") as {
+  let activeRaw: string;
+  let monitorsRaw: string;
+  if (exec.batchHyprJson) {
+    [activeRaw, monitorsRaw] = await exec.batchHyprJson(["j/activewindow", "j/monitors"], {
+      timeoutMs: 2000,
+    });
+  } else {
+    const [activeRes, monitorsRes] = await Promise.all([
+      exec.runFile("hyprctl", ["activewindow", "-j"], { timeoutMs: 2000 }),
+      exec.runFile("hyprctl", ["monitors", "-j"], { timeoutMs: 2000 }),
+    ]);
+    activeRaw = activeRes.stdout || "{}";
+    monitorsRaw = monitorsRes.stdout || "[]";
+  }
+  const active = JSON.parse(activeRaw || "{}") as {
     address?: string;
     stableId?: string;
     workspace?: { name?: string };
   };
-  const monitors = JSON.parse(monitorsRes.stdout || "[]") as Array<{
+  const monitors = JSON.parse(monitorsRaw || "[]") as Array<{
     specialWorkspace?: { name?: string };
   }>;
   return {

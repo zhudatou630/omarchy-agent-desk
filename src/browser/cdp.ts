@@ -31,6 +31,7 @@ export class CdpClient {
   private targetToSession = new Map<string, string>();
   private sessionToTarget = new Map<string, string>();
   private attaching = new Map<string, Promise<string>>();
+  private focusEmulatedSessions = new Set<string>();
   private closeListeners = new Set<() => void>();
 
   get isConnected(): boolean {
@@ -93,6 +94,7 @@ export class CdpClient {
           this.targetToSession.clear();
           this.sessionToTarget.clear();
           this.attaching.clear();
+          this.focusEmulatedSessions.clear();
           this.rejectAllPending(new Error("CDP WebSocket closed"));
           for (const cb of this.closeListeners) {
             try {
@@ -112,6 +114,7 @@ export class CdpClient {
     this.targetToSession.clear();
     this.sessionToTarget.clear();
     this.attaching.clear();
+    this.focusEmulatedSessions.clear();
     this.rejectAllPending(new Error("CDP client closed"));
     if (ws) {
       try {
@@ -173,6 +176,7 @@ export class CdpClient {
     if (sessionId) {
       this.targetToSession.delete(targetId);
       this.sessionToTarget.delete(sessionId);
+      this.focusEmulatedSessions.delete(sessionId);
     }
     return Boolean(res.success);
   }
@@ -194,7 +198,7 @@ export class CdpClient {
       this.sessionToTarget.set(sessionId, targetId);
 
       // Enable essential domains for this tab session
-      await Promise.allSettled([
+      const settled = await Promise.allSettled([
         this.send("Page.enable", {}, sessionId, 5000),
         this.send("DOM.enable", {}, sessionId, 5000),
         this.send("Runtime.enable", {}, sessionId, 5000),
@@ -211,7 +215,13 @@ export class CdpClient {
         this.targetToSession.get(targetId) !== sessionId ||
         this.sessionToTarget.get(sessionId) !== targetId
       ) {
+        this.focusEmulatedSessions.delete(sessionId);
         throw new Error(`Target '${targetId}' detached or disconnected during attach`);
+      }
+
+      // Only cache focus emulation when the CDP call actually fulfilled (allows retry if it failed).
+      if (settled[6].status === "fulfilled") {
+        this.focusEmulatedSessions.add(sessionId);
       }
 
       return sessionId;
@@ -225,6 +235,20 @@ export class CdpClient {
         this.attaching.delete(targetId);
       }
     }
+  }
+
+  /**
+   * Ensure focus emulation is enabled for `sessionId` without sending redundant CDP calls once
+   * it has succeeded for this live session. If a previous attempt failed, retries transparently.
+   */
+  async ensureFocusEmulation(sessionId: string): Promise<void> {
+    if (this.focusEmulatedSessions.has(sessionId)) return;
+    try {
+      await this.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId, 2000);
+      if (this.sessionToTarget.has(sessionId)) {
+        this.focusEmulatedSessions.add(sessionId);
+      }
+    } catch {}
   }
 
   getTargetIdForSession(sessionId: string): string | undefined {
@@ -265,6 +289,7 @@ export class CdpClient {
         if (detachedSession) {
           const tid = this.sessionToTarget.get(detachedSession);
           this.sessionToTarget.delete(detachedSession);
+          this.focusEmulatedSessions.delete(detachedSession);
           if (tid) {
             this.targetToSession.delete(tid);
             this.attaching.delete(tid);
@@ -274,7 +299,10 @@ export class CdpClient {
           const sid = this.targetToSession.get(detachedTarget);
           this.targetToSession.delete(detachedTarget);
           this.attaching.delete(detachedTarget);
-          if (sid) this.sessionToTarget.delete(sid);
+          if (sid) {
+            this.sessionToTarget.delete(sid);
+            this.focusEmulatedSessions.delete(sid);
+          }
         }
       } else if (msg.method === "Target.targetDestroyed") {
         const tid = typeof params.targetId === "string" ? params.targetId : undefined;
@@ -282,7 +310,10 @@ export class CdpClient {
           const sid = this.targetToSession.get(tid);
           this.targetToSession.delete(tid);
           this.attaching.delete(tid);
-          if (sid) this.sessionToTarget.delete(sid);
+          if (sid) {
+            this.sessionToTarget.delete(sid);
+            this.focusEmulatedSessions.delete(sid);
+          }
         }
       }
 

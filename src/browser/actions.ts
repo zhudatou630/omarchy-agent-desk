@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { CdpClient } from "./cdp.ts";
 import type { ActionResult } from "../shared/protocol.ts";
@@ -284,7 +284,6 @@ export async function navigatePage(
           detail: `Navigation to '${normalizedUrl}' did not finish loading within ${Math.min(waitMs, 10_000)}ms`,
         };
       }
-      await sleep(150);
     }
 
     const meta = await getPageMeta(cdp, sessionId);
@@ -312,6 +311,19 @@ async function resolveObjectId(
   }
 }
 
+function releaseObjectAsync(cdp: CdpClient, sessionId: string, objectId: string | null): void {
+  if (!objectId) return;
+  void cdp.send("Runtime.releaseObject", { objectId }, sessionId, 2000).catch(() => {});
+}
+
+async function ensureFocusEmulation(cdp: CdpClient, sessionId: string): Promise<void> {
+  if (typeof cdp.ensureFocusEmulation === "function") {
+    await cdp.ensureFocusEmulation(sessionId);
+    return;
+  }
+  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId, 2000).catch(() => {});
+}
+
 interface ElementGeom {
   ok: boolean;
   reason?: string;
@@ -320,19 +332,25 @@ interface ElementGeom {
   y?: number;
   width?: number;
   height?: number;
+  probeInstalled?: boolean;
 }
 
 async function scrollAndMeasure(
   cdp: CdpClient,
   sessionId: string,
   objectId: string,
+  opts: { installClickProbe?: boolean; allowCoveredForce?: boolean } = {},
 ): Promise<ElementGeom> {
   const res = await cdp.send<{ result?: { value?: ElementGeom } }>(
     "Runtime.callFunctionOn",
     {
       objectId,
       returnByValue: true,
-      functionDeclaration: `function() {
+      arguments: [
+        { value: Boolean(opts.installClickProbe) },
+        { value: Boolean(opts.allowCoveredForce) },
+      ],
+      functionDeclaration: `function(installClickProbe, allowCoveredForce) {
         const el = this;
         if (!el || !el.isConnected) return { ok: false, reason: 'DETACHED' };
         if (typeof el.scrollIntoView === 'function') {
@@ -350,12 +368,21 @@ async function scrollAndMeasure(
           for (let n = inner; n; n = n.parentNode || n.host) if (n === outer) return true;
           return false;
         };
+        const armProbe = () => {
+          if (window.__deskClickHandler) window.removeEventListener('click', window.__deskClickHandler, true);
+          window.__deskClickSeen = false;
+          window.__deskClickHandler = (e) => { if (e && e.isTrusted) window.__deskClickSeen = true; };
+          window.addEventListener('click', window.__deskClickHandler, true);
+          return true;
+        };
         if (hit && !composedContains(el, hit) && !composedContains(hit, el)) {
           const label = hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '') +
             (typeof hit.className === 'string' && hit.className ? '.' + hit.className.trim().split(/\\s+/).slice(0, 2).join('.') : '');
-          return { ok: false, reason: 'COVERED', coveredBy: label, x, y, width: r.width, height: r.height };
+          const probeInstalled = installClickProbe && allowCoveredForce ? armProbe() : false;
+          return { ok: false, reason: 'COVERED', coveredBy: label, x, y, width: r.width, height: r.height, probeInstalled };
         }
-        return { ok: true, x, y, width: r.width, height: r.height };
+        const probeInstalled = installClickProbe ? armProbe() : false;
+        return { ok: true, x, y, width: r.width, height: r.height, probeInstalled };
       }`,
     },
     sessionId,
@@ -377,7 +404,7 @@ export async function clickNode(
   opts: { targetId?: string; button?: "left" | "right" | "middle"; clickCount?: number; force?: boolean } = {},
 ): Promise<ActionResult> {
   await ensureTargetActive(cdp, opts.targetId);
-  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId, 2000).catch(() => {});
+  await ensureFocusEmulation(cdp, sessionId);
   const objectId = await resolveObjectId(cdp, sessionId, backendNodeId);
   if (!objectId) {
     const meta = await getPageMeta(cdp, sessionId);
@@ -390,92 +417,84 @@ export async function clickNode(
     };
   }
 
-  const geom = await scrollAndMeasure(cdp, sessionId, objectId);
-  if (!geom.ok && !(opts.force && geom.reason === "COVERED" && geom.x !== undefined && geom.y !== undefined)) {
-    const meta = await getPageMeta(cdp, sessionId);
-    return {
-      outcome: "refused",
-      tabId,
-      ...meta,
-      code: geom.reason || "NOT_INTERACTABLE",
-      detail: geom.coveredBy
-        ? `Target is covered by ${geom.coveredBy}. Dismiss overlay, scroll, or pass force: true.`
-        : `Target is not clickable (${geom.reason}).`,
-    };
-  }
+  try {
+    const button = opts.button || "left";
+    const clickCount = opts.clickCount || 1;
+    const buttonsMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
+    const probeDomFallback = button === "left" && clickCount === 1;
 
-  const x = Math.round(geom.x!);
-  const y = Math.round(geom.y!);
-  const button = opts.button || "left";
-  const clickCount = opts.clickCount || 1;
-
-  const buttonsMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
-  const probeDomFallback = button === "left" && clickCount === 1;
-  if (probeDomFallback) {
-    await cdp.send(
-      "Runtime.evaluate",
-      {
-        expression: `(() => {
-          if (window.__deskClickHandler) window.removeEventListener('click', window.__deskClickHandler, true);
-          window.__deskClickSeen = false;
-          window.__deskClickHandler = (e) => { if (e && e.isTrusted) window.__deskClickSeen = true; };
-          window.addEventListener('click', window.__deskClickHandler, true);
-        })()`,
-      },
-      sessionId,
-      2000,
-    ).catch(() => {});
-  }
-
-  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId);
-  for (let i = 1; i <= clickCount; i++) {
-    await cdp.send(
-      "Input.dispatchMouseEvent",
-      { type: "mousePressed", x, y, button, buttons: buttonsMask, clickCount: i },
-      sessionId,
-    );
-    await sleep(25);
-    await cdp.send(
-      "Input.dispatchMouseEvent",
-      { type: "mouseReleased", x, y, button, buttons: 0, clickCount: i },
-      sessionId,
-    );
-  }
-
-  let via: "cdp" | "dom" = "cdp";
-  if (probeDomFallback) {
-    // If Chromium/Wayland dropped the synthetic mouse input (no trusted click observed while
-    // the element is still connected), fall back to el.click() without risking double-clicks.
-    const check = await cdp.send<{ result?: { value?: { seen: boolean; fallback: boolean } } }>(
-      "Runtime.callFunctionOn",
-      {
-        objectId,
-        returnByValue: true,
-        functionDeclaration: `function() {
-          if (window.__deskClickHandler) {
-            window.removeEventListener('click', window.__deskClickHandler, true);
-            delete window.__deskClickHandler;
-          }
-          const seen = Boolean(window.__deskClickSeen);
-          delete window.__deskClickSeen;
-          if (!seen && this && this.isConnected && typeof this.click === 'function') {
-            this.click();
-            return { seen: false, fallback: true };
-          }
-          return { seen, fallback: false };
-        }`,
-      },
-      sessionId,
-      3000,
-    ).catch(() => null);
-    if (check?.result?.value?.fallback) {
-      via = "dom";
+    const geom = await scrollAndMeasure(cdp, sessionId, objectId, {
+      installClickProbe: probeDomFallback,
+      allowCoveredForce: opts.force === true,
+    });
+    if (!geom.ok && !(opts.force && geom.reason === "COVERED" && geom.x !== undefined && geom.y !== undefined)) {
+      const meta = await getPageMeta(cdp, sessionId);
+      return {
+        outcome: "refused",
+        tabId,
+        ...meta,
+        code: geom.reason || "NOT_INTERACTABLE",
+        detail: geom.coveredBy
+          ? `Target is covered by ${geom.coveredBy}. Dismiss overlay, scroll, or pass force: true.`
+          : `Target is not clickable (${geom.reason}).`,
+      };
     }
-  }
-  await sleep(100);
 
-  const meta = await getPageMeta(cdp, sessionId);
-  return { outcome: "delivered", tabId, ...meta, data: via === "dom" ? { x, y, via } : { x, y } };
+    const x = Math.round(geom.x!);
+    const y = Math.round(geom.y!);
+
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId);
+    for (let i = 1; i <= clickCount; i++) {
+      await cdp.send(
+        "Input.dispatchMouseEvent",
+        { type: "mousePressed", x, y, button, buttons: buttonsMask, clickCount: i },
+        sessionId,
+      );
+      await sleep(25);
+      await cdp.send(
+        "Input.dispatchMouseEvent",
+        { type: "mouseReleased", x, y, button, buttons: 0, clickCount: i },
+        sessionId,
+      );
+    }
+
+    let via: "cdp" | "dom" = "cdp";
+    if (probeDomFallback) {
+      // If Chromium/Wayland dropped the synthetic mouse input (no trusted click observed while
+      // the element is still connected), fall back to el.click() without risking double-clicks.
+      const check = await cdp.send<{ result?: { value?: { seen: boolean; fallback: boolean } } }>(
+        "Runtime.callFunctionOn",
+        {
+          objectId,
+          returnByValue: true,
+          functionDeclaration: `function() {
+            if (window.__deskClickHandler) {
+              window.removeEventListener('click', window.__deskClickHandler, true);
+              delete window.__deskClickHandler;
+            }
+            const seen = Boolean(window.__deskClickSeen);
+            delete window.__deskClickSeen;
+            if (!seen && this && this.isConnected && typeof this.click === 'function') {
+              this.click();
+              return { seen: false, fallback: true };
+            }
+            return { seen, fallback: false };
+          }`,
+        },
+        sessionId,
+        3000,
+      ).catch(() => null);
+      if (check?.result?.value?.fallback) {
+        via = "dom";
+      }
+    }
+    await sleep(25);
+
+    const meta = await getPageMeta(cdp, sessionId);
+    return { outcome: "delivered", tabId, ...meta, data: via === "dom" ? { x, y, via } : { x, y } };
+  } finally {
+    releaseObjectAsync(cdp, sessionId, objectId);
+  }
 }
 
 export async function hoverNode(
@@ -486,24 +505,28 @@ export async function hoverNode(
   opts: { targetId?: string } = {},
 ): Promise<ActionResult> {
   await ensureTargetActive(cdp, opts.targetId);
-  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId, 2000).catch(() => {});
+  await ensureFocusEmulation(cdp, sessionId);
   const objectId = await resolveObjectId(cdp, sessionId, backendNodeId);
   if (!objectId) {
     const meta = await getPageMeta(cdp, sessionId);
     return { outcome: "refused", tabId, ...meta, code: "STALE_REF", detail: "Element detached; re-snapshot." };
   }
-  const geom = await scrollAndMeasure(cdp, sessionId, objectId);
-  if (geom.x === undefined || geom.y === undefined) {
+  try {
+    const geom = await scrollAndMeasure(cdp, sessionId, objectId);
+    if (geom.x === undefined || geom.y === undefined) {
+      const meta = await getPageMeta(cdp, sessionId);
+      return { outcome: "refused", tabId, ...meta, code: geom.reason || "NOT_VISIBLE" };
+    }
+    await cdp.send(
+      "Input.dispatchMouseEvent",
+      { type: "mouseMoved", x: Math.round(geom.x), y: Math.round(geom.y) },
+      sessionId,
+    );
     const meta = await getPageMeta(cdp, sessionId);
-    return { outcome: "refused", tabId, ...meta, code: geom.reason || "NOT_VISIBLE" };
+    return { outcome: "delivered", tabId, ...meta, data: { x: Math.round(geom.x), y: Math.round(geom.y) } };
+  } finally {
+    releaseObjectAsync(cdp, sessionId, objectId);
   }
-  await cdp.send(
-    "Input.dispatchMouseEvent",
-    { type: "mouseMoved", x: Math.round(geom.x), y: Math.round(geom.y) },
-    sessionId,
-  );
-  const meta = await getPageMeta(cdp, sessionId);
-  return { outcome: "delivered", tabId, ...meta, data: { x: Math.round(geom.x), y: Math.round(geom.y) } };
 }
 
 export async function fillNode(
@@ -515,135 +538,153 @@ export async function fillNode(
   opts: { targetId?: string; clear?: boolean; submit?: boolean } = {},
 ): Promise<ActionResult> {
   await ensureTargetActive(cdp, opts.targetId);
-  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId, 2000).catch(() => {});
+  await ensureFocusEmulation(cdp, sessionId);
   const objectId = await resolveObjectId(cdp, sessionId, backendNodeId);
   if (!objectId) {
     const meta = await getPageMeta(cdp, sessionId);
     return { outcome: "refused", tabId, ...meta, code: "STALE_REF", detail: "Element detached; re-snapshot." };
   }
 
-  const clear = opts.clear !== false;
-  const prep = await cdp.send<{ result?: { value?: { ok: boolean; reason?: string; beforeValue?: string } } }>(
-    "Runtime.callFunctionOn",
-    {
-      objectId,
-      returnByValue: true,
-      arguments: [{ value: clear }],
-      functionDeclaration: `function(shouldClear) {
-        const el = this;
-        if (!el || !el.isConnected) return { ok: false, reason: 'DETACHED' };
-        if (el.disabled) return { ok: false, reason: 'DISABLED' };
-        if (el.readOnly) return { ok: false, reason: 'READONLY' };
-        const nonTextTypes = ['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden', 'range', 'color'];
-        const fillable =
-          el.isContentEditable ||
-          el instanceof HTMLTextAreaElement ||
-          (el instanceof HTMLInputElement && !nonTextTypes.includes((el.type || 'text').toLowerCase()));
-        if (!fillable) return { ok: false, reason: 'NOT_FILLABLE' };
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        el.focus();
-        let beforeValue = '';
-        if (shouldClear) {
-          if (el.isContentEditable) {
-            document.execCommand('selectAll', false);
-            document.execCommand('delete', false);
-          } else {
-            const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-            if (setter) setter.call(el, '');
-            else el.value = '';
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-          }
-        } else if (!el.isContentEditable) {
-          beforeValue = String(el.value ?? '');
-          try {
-            el.setSelectionRange(el.value.length, el.value.length);
-          } catch {}
-        }
-        return { ok: true, beforeValue };
-      }`,
-    },
-    sessionId,
-    5000,
-  );
-
-  if (!prep.result?.value?.ok) {
-    const meta = await getPageMeta(cdp, sessionId);
-    return {
-      outcome: "refused",
-      tabId,
-      ...meta,
-      code: prep.result?.value?.reason || "FOCUS_FAILED",
-      detail: `Cannot fill target (${prep.result?.value?.reason || "unknown"})`,
-    };
-  }
-
-  const beforeValue = typeof prep.result.value.beforeValue === "string" ? prep.result.value.beforeValue : "";
-
-  // CDP Input.insertText supports full Unicode/Chinese cleanly and emits native input events.
-  // If the Wayland surface is unmapped and insertText didn't commit to a standard input/textarea,
-  // fall back to native value setter + InputEvent so React/Vue/vanilla forms still receive the text.
-  // Run the same readback verification for both non-empty and empty text before allowing submit.
-  if (text.length > 0) {
-    await cdp.send("Input.insertText", { text }, sessionId);
-  }
-  const verify = await cdp
-    .send<{ result?: { value?: { ok: boolean; value?: string } } }>(
+  try {
+    const clear = opts.clear !== false;
+    const prep = await cdp.send<{ result?: { value?: { ok: boolean; reason?: string; beforeValue?: string } } }>(
       "Runtime.callFunctionOn",
       {
         objectId,
         returnByValue: true,
-        arguments: [{ value: text }, { value: clear }, { value: beforeValue }],
-        functionDeclaration: `function(val, wasCleared, prevVal) {
+        arguments: [{ value: clear }],
+        functionDeclaration: `function(shouldClear) {
           const el = this;
-          if (!el.isContentEditable && (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement)) {
-            const norm = (s) => String(s ?? '').replace(/\\r\\n/g, '\\n');
-            const normVal = norm(val);
-            const expectedVal = wasCleared ? normVal : (norm(prevVal) + normVal);
-            const actualNorm = norm(el.value);
-            if (actualNorm !== expectedVal) {
+          if (!el || !el.isConnected) return { ok: false, reason: 'DETACHED' };
+          if (el.disabled) return { ok: false, reason: 'DISABLED' };
+          if (el.readOnly) return { ok: false, reason: 'READONLY' };
+          const nonTextTypes = ['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden', 'range', 'color'];
+          const fillable =
+            el.isContentEditable ||
+            el instanceof HTMLTextAreaElement ||
+            (el instanceof HTMLInputElement && !nonTextTypes.includes((el.type || 'text').toLowerCase()));
+          if (!fillable) return { ok: false, reason: 'NOT_FILLABLE' };
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          el.focus();
+          let beforeValue = '';
+          if (shouldClear) {
+            if (el.isContentEditable) {
+              document.execCommand('selectAll', false);
+              document.execCommand('delete', false);
+            } else {
               const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
               const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-              if (setter) setter.call(el, expectedVal);
-              else el.value = expectedVal;
-              el.dispatchEvent(new InputEvent('input', { bubbles: true, data: val, inputType: val.length > 0 ? 'insertText' : 'deleteContentBackward' }));
+              if (setter) setter.call(el, '');
+              else el.value = '';
+              el.dispatchEvent(new Event('input', { bubbles: true }));
             }
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-            const actual = String(el.value ?? '');
-            const finalNorm = norm(actual);
-            return { ok: finalNorm === expectedVal, value: actual };
+          } else if (!el.isContentEditable) {
+            beforeValue = String(el.value ?? '');
+            try {
+              el.setSelectionRange(el.value.length, el.value.length);
+            } catch {}
           }
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-          if (el.isContentEditable && wasCleared && val.length === 0) {
-            const currentText = String(el.textContent ?? el.innerText ?? '').replace(/\\u200B/g, '');
-            return { ok: currentText.length === 0, value: currentText };
-          }
-          return { ok: true };
+          return { ok: true, beforeValue };
         }`,
       },
       sessionId,
-      3000,
-    )
-    .catch(() => null);
-  if (!verify?.result?.value || !verify.result.value.ok) {
-    const meta = await getPageMeta(cdp, sessionId);
-    return {
-      outcome: "refused",
-      tabId,
-      ...meta,
-      code: "VALUE_MISMATCH",
-      detail: verify?.result?.value
-        ? `Input did not accept value (current value: ${JSON.stringify(verify.result.value.value ?? "")})`
-        : "Could not verify input value after fill",
-    };
-  }
+      5000,
+    );
 
-  if (opts.submit) {
-    await pressKey(cdp, sessionId, tabId, "Enter", { targetId: opts.targetId });
-  }
+    if (!prep.result?.value?.ok) {
+      const meta = await getPageMeta(cdp, sessionId);
+      return {
+        outcome: "refused",
+        tabId,
+        ...meta,
+        code: prep.result?.value?.reason || "FOCUS_FAILED",
+        detail: `Cannot fill target (${prep.result?.value?.reason || "unknown"})`,
+      };
+    }
 
-  const meta = await getPageMeta(cdp, sessionId);
-  return { outcome: "delivered", tabId, ...meta };
+    const beforeValue = typeof prep.result.value.beforeValue === "string" ? prep.result.value.beforeValue : "";
+
+    // CDP Input.insertText supports full Unicode/Chinese cleanly and emits native input events.
+    // If the Wayland surface is unmapped and insertText didn't commit to a standard input/textarea,
+    // fall back to native value setter + InputEvent so React/Vue/vanilla forms still receive the text.
+    // Run the same readback verification for both non-empty and empty text before allowing submit.
+    if (text.length > 0) {
+      await cdp.send("Input.insertText", { text }, sessionId);
+    }
+    const verify = await cdp
+      .send<{ result?: { value?: { ok: boolean; value?: string; url?: string; title?: string } } }>(
+        "Runtime.callFunctionOn",
+        {
+          objectId,
+          returnByValue: true,
+          arguments: [{ value: text }, { value: clear }, { value: beforeValue }],
+          functionDeclaration: `function(val, wasCleared, prevVal) {
+            const el = this;
+            const readMeta = () =>
+              (typeof location !== 'undefined' && typeof document !== 'undefined')
+                ? { url: location.href, title: document.title || '' }
+                : {};
+            if (!el.isContentEditable && (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement)) {
+              const norm = (s) => String(s ?? '').replace(/\\r\\n/g, '\\n');
+              const normVal = norm(val);
+              const expectedVal = wasCleared ? normVal : (norm(prevVal) + normVal);
+              const actualNorm = norm(el.value);
+              if (actualNorm !== expectedVal) {
+                const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                if (setter) setter.call(el, expectedVal);
+                else el.value = expectedVal;
+                el.dispatchEvent(new InputEvent('input', { bubbles: true, data: val, inputType: val.length > 0 ? 'insertText' : 'deleteContentBackward' }));
+              }
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+              const actual = String(el.value ?? '');
+              const finalNorm = norm(actual);
+              return { ok: finalNorm === expectedVal, value: actual, ...readMeta() };
+            }
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            if (el.isContentEditable && wasCleared && val.length === 0) {
+              const currentText = String(el.textContent ?? el.innerText ?? '').replace(/\\u200B/g, '');
+              return { ok: currentText.length === 0, value: currentText, ...readMeta() };
+            }
+            return { ok: true, ...readMeta() };
+          }`,
+        },
+        sessionId,
+        3000,
+      )
+      .catch(() => null);
+    if (!verify?.result?.value || !verify.result.value.ok) {
+      const meta =
+        typeof verify?.result?.value?.url === "string"
+          ? { url: verify.result.value.url, title: verify.result.value.title || "" }
+          : await getPageMeta(cdp, sessionId);
+      return {
+        outcome: "refused",
+        tabId,
+        ...meta,
+        code: "VALUE_MISMATCH",
+        detail: verify?.result?.value
+          ? `Input did not accept value (current value: ${JSON.stringify(verify.result.value.value ?? "")})`
+          : "Could not verify input value after fill",
+      };
+    }
+
+    if (opts.submit) {
+      // Re-activate before Enter in case a concurrent Space activated another tab mid-fill (Invariant 3).
+      await ensureTargetActive(cdp, opts.targetId);
+      await dispatchKeyChordEvents(cdp, sessionId, "Enter");
+      const meta = await getPageMeta(cdp, sessionId);
+      return { outcome: "delivered", tabId, ...meta };
+    }
+
+    const meta =
+      typeof verify.result.value.url === "string"
+        ? { url: verify.result.value.url, title: verify.result.value.title || "" }
+        : await getPageMeta(cdp, sessionId);
+    return { outcome: "delivered", tabId, ...meta };
+  } finally {
+    releaseObjectAsync(cdp, sessionId, objectId);
+  }
 }
 
 export async function selectOptionNode(
@@ -659,43 +700,44 @@ export async function selectOptionNode(
     return { outcome: "refused", tabId, ...meta, code: "STALE_REF" };
   }
 
-  const res = await cdp.send<{ result?: { value?: { ok: boolean; selected?: string; reason?: string } } }>(
-    "Runtime.callFunctionOn",
-    {
-      objectId,
-      returnByValue: true,
-      arguments: [{ value: valueOrLabel }],
-      functionDeclaration: `function(target) {
-        const el = this;
-        if (!el || el.tagName !== 'SELECT') return { ok: false, reason: 'NOT_SELECT' };
-        const opts = Array.from(el.options || []);
-        const match = opts.find(o => o.value === target || o.text.trim() === target);
-        if (!match) return { ok: false, reason: 'OPTION_NOT_FOUND' };
-        el.value = match.value;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        return { ok: true, selected: match.value };
-      }`,
-    },
-    sessionId,
-    5000,
-  );
+  try {
+    const res = await cdp.send<{ result?: { value?: { ok: boolean; selected?: string; reason?: string } } }>(
+      "Runtime.callFunctionOn",
+      {
+        objectId,
+        returnByValue: true,
+        arguments: [{ value: valueOrLabel }],
+        functionDeclaration: `function(target) {
+          const el = this;
+          if (!el || el.tagName !== 'SELECT') return { ok: false, reason: 'NOT_SELECT' };
+          const opts = Array.from(el.options || []);
+          const match = opts.find(o => o.value === target || o.text.trim() === target);
+          if (!match) return { ok: false, reason: 'OPTION_NOT_FOUND' };
+          el.value = match.value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return { ok: true, selected: match.value };
+        }`,
+      },
+      sessionId,
+      5000,
+    );
 
-  const meta = await getPageMeta(cdp, sessionId);
-  if (!res.result?.value?.ok) {
-    return { outcome: "refused", tabId, ...meta, code: res.result?.value?.reason || "SELECT_FAILED" };
+    const meta = await getPageMeta(cdp, sessionId);
+    if (!res.result?.value?.ok) {
+      return { outcome: "refused", tabId, ...meta, code: res.result?.value?.reason || "SELECT_FAILED" };
+    }
+    return { outcome: "delivered", tabId, ...meta, data: { selected: res.result.value.selected } };
+  } finally {
+    releaseObjectAsync(cdp, sessionId, objectId);
   }
-  return { outcome: "delivered", tabId, ...meta, data: { selected: res.result.value.selected } };
 }
 
-export async function pressKey(
+async function dispatchKeyChordEvents(
   cdp: CdpClient,
   sessionId: string,
-  tabId: string,
   chord: string,
-  opts: { targetId?: string } = {},
-): Promise<ActionResult> {
-  await ensureTargetActive(cdp, opts.targetId);
+): Promise<void> {
   const { modifiers, mainKey } = parseKeyChord(chord);
 
   const mapped = KEY_LOOKUP[mainKey.toLowerCase()];
@@ -743,7 +785,17 @@ export async function pressKey(
     },
     sessionId,
   );
+}
 
+export async function pressKey(
+  cdp: CdpClient,
+  sessionId: string,
+  tabId: string,
+  chord: string,
+  opts: { targetId?: string } = {},
+): Promise<ActionResult> {
+  await ensureTargetActive(cdp, opts.targetId);
+  await dispatchKeyChordEvents(cdp, sessionId, chord);
   const meta = await getPageMeta(cdp, sessionId);
   return { outcome: "delivered", tabId, ...meta };
 }
@@ -773,14 +825,18 @@ export async function scrollPage(
       const meta = await getPageMeta(cdp, sessionId);
       return { outcome: "refused", tabId, ...meta, code: "STALE_REF" };
     }
-    await cdp.send(
-      "Runtime.callFunctionOn",
-      {
-        objectId,
-        functionDeclaration: `function() { this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }`,
-      },
-      sessionId,
-    );
+    try {
+      await cdp.send(
+        "Runtime.callFunctionOn",
+        {
+          objectId,
+          functionDeclaration: `function() { this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }`,
+        },
+        sessionId,
+      );
+    } finally {
+      releaseObjectAsync(cdp, sessionId, objectId);
+    }
   } else {
     const dx = opts.deltaX ?? 0;
     const dy = opts.deltaY ?? 600;
@@ -865,6 +921,8 @@ export async function waitForCondition(
     return { outcome: "delivered", tabId, ...meta };
   }
 
+  const pollStepsMs = [30, 60, 120, 200];
+  let pollIdx = 0;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (opts.signal?.aborted) {
@@ -872,7 +930,7 @@ export async function waitForCondition(
     }
     const step = await runCheck(async (): Promise<ActionResult | null> => {
       const check = await cdp.send<{
-        result?: { value?: boolean };
+        result?: { value?: { matched: boolean; url?: string; title?: string } };
         exceptionDetails?: { exception?: { description?: string }; text?: string };
       }>(
         "Runtime.evaluate",
@@ -881,10 +939,10 @@ export async function waitForCondition(
             const textNeed = ${JSON.stringify(opts.text ?? null)};
             const urlNeed = ${JSON.stringify(opts.urlContains ?? null)};
             const selNeed = ${JSON.stringify(opts.selector ?? null)};
-            if (urlNeed && !location.href.includes(urlNeed)) return false;
-            if (selNeed && !document.querySelector(selNeed)) return false;
-            if (textNeed && !(document.body?.innerText || '').includes(textNeed)) return false;
-            return true;
+            if (urlNeed && !location.href.includes(urlNeed)) return { matched: false };
+            if (selNeed && !document.querySelector(selNeed)) return { matched: false };
+            if (textNeed && !(document.body?.innerText || '').includes(textNeed)) return { matched: false };
+            return { matched: true, url: location.href, title: document.title || '' };
           })()`,
           returnByValue: true,
         },
@@ -902,16 +960,21 @@ export async function waitForCondition(
           detail: check.exceptionDetails.exception?.description || check.exceptionDetails.text || "Condition threw",
         };
       }
-      if (check.result?.value === true) {
-        const meta = await getPageMeta(cdp, sessionId);
-        return { outcome: "delivered", tabId, ...meta };
+      if (check.result?.value?.matched === true) {
+        return {
+          outcome: "delivered",
+          tabId,
+          url: check.result.value.url || "",
+          title: check.result.value.title || "",
+        };
       }
       return null;
     });
     if (step) return step;
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-    await sleep(Math.min(200, remaining));
+    const stepDelay = pollStepsMs[Math.min(pollIdx++, pollStepsMs.length - 1)];
+    await sleep(Math.min(stepDelay, remaining));
   }
 
   const meta = await runCheck(() => getPageMeta(cdp, sessionId));
@@ -929,14 +992,22 @@ export async function captureScreenshot(
   sessionId: string,
   tabId: string,
   shotsDir: string,
-  opts: { targetId?: string; outPath?: string; fullPage?: boolean; includeBase64?: boolean } = {},
+  opts: {
+    targetId?: string;
+    outPath?: string;
+    fullPage?: boolean;
+    includeBase64?: boolean;
+    skipActivateWait?: boolean;
+  } = {},
 ): Promise<ActionResult & { path?: string; base64?: string }> {
   ensureDir(shotsDir, 0o700);
   if (opts.targetId) {
     // Activate tab inside Chrome so hidden Wayland compositor flushes fresh surface frames
     // without stealing Hyprland OS focus (suppressed by window rule).
     await cdp.send("Target.activateTarget", { targetId: opts.targetId }, undefined, 3000).catch(() => {});
-    await sleep(80);
+    if (!opts.skipActivateWait) {
+      await sleep(80);
+    }
   }
   // captureBeyondViewport alone still captures only the viewport; full page needs an explicit clip.
   let clip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
@@ -985,9 +1056,10 @@ export async function captureScreenshot(
   const filePath =
     opts.outPath ||
     join(shotsDir, `${Date.now()}-${sanitizeFilename(tabId)}.png`);
-  writeFileSync(filePath, Buffer.from(res.data, "base64"));
-
-  const meta = await getPageMeta(cdp, sessionId);
+  const [, meta] = await Promise.all([
+    writeFile(filePath, Buffer.from(res.data, "base64")),
+    getPageMeta(cdp, sessionId),
+  ]);
   return {
     outcome: "delivered",
     tabId,
